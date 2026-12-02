@@ -11,10 +11,12 @@
 import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { stringifyJson } from "./json.ts";
 
 export interface HistoryWindow {
   pct: number;
-  resetsAt: string | number | null;
+  resetsAt?: string | number | null;
+  resets_at?: string;
 }
 
 export interface HistoryEntry {
@@ -23,6 +25,7 @@ export interface HistoryEntry {
     route?: { baseUrl: string; auth: string }; // absent: the Keychain login
     plan?: string;
     fiveHour?: HistoryWindow;
+    five_hour?: HistoryWindow;
     weekly?: HistoryWindow;
     scoped?: { label: string; group: string; window: HistoryWindow }[];
     // Extra-usage credits. A running total against a monthly limit, with no
@@ -37,6 +40,7 @@ export interface HistoryEntry {
   // Antigravity (agy): one pair of windows per model group.
   gemini?: {
     capturedAt?: number; // when agy was read; a run may show a cached reading
+    captured_at_ms?: number;
     groups?: { name: string; fiveHour?: HistoryWindow; weekly?: HistoryWindow }[];
   };
 }
@@ -58,11 +62,18 @@ export async function appendHistory(entry: HistoryEntry): Promise<void> {
   const path = historyPath();
   try {
     await mkdir(dirname(path), { recursive: true });
-    await appendFile(path, JSON.stringify(entry) + "\n");
+    await appendFile(path, stringifyJson(entry) + "\n");
     if ((await stat(path)).size > MAX_BYTES) {
       const cutoff = Date.now() - KEEP_MS;
-      const kept = (await readHistory(cutoff)).map((e) => JSON.stringify(e) + "\n").join("");
-      await writeFile(path, kept);
+      const kept = (await readFile(path, "utf8")).split("\n").filter((line) => {
+        try {
+          const row = JSON.parse(line);
+          return (row.at_ms ?? row.at) >= cutoff;
+        } catch {
+          return false;
+        }
+      });
+      await writeFile(path, kept.join("\n") + "\n");
     }
   } catch {
     // read-only home, full disk: skip
@@ -81,8 +92,9 @@ export async function readHistory(sinceMs = 0): Promise<HistoryEntry[]> {
   for (const line of text.split("\n")) {
     if (!line) continue;
     try {
-      const e = JSON.parse(line) as HistoryEntry;
-      if (typeof e.at === "number" && e.at >= sinceMs) out.push(e);
+      const e = JSON.parse(line) as HistoryEntry & { at_ms?: number };
+      const at = e.at_ms ?? e.at;
+      if (typeof at === "number" && at >= sinceMs) out.push({ ...e, at });
     } catch {
       // a line cut short by a concurrent write
     }

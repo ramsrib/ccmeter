@@ -39,6 +39,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { claudeRouteFromEnv, loadAgyToken, loadClaudeCreds, routeAuth, type ClaudeRoute } from "./lib/creds.ts";
 import { appendHistory } from "./lib/history.ts";
+import { stringifyJson } from "./lib/json.ts";
 import { jsonlRecursive, readJsonl } from "./lib/walk.ts";
 import {
   bar,
@@ -69,7 +70,7 @@ const DIRECT_HINT = "--direct meters the claude.ai login instead, which may be a
 
 interface UsageWindow {
   pct: number;
-  resetsAt: string | number | null;
+  resetsAt?: string | number | null;
 }
 
 interface ClaudeUsage {
@@ -82,7 +83,7 @@ interface ClaudeUsage {
   weekly?: UsageWindow;
   // Per-model / per-surface caps (e.g. Fable) that draw down a parent window
   // rather than a bucket of their own — `group` names the parent, and the
-  // entry's `resets_at` is null because it resets with it. The `limits[]`
+  // entry omits `resets_at` because it resets with it. The `limits[]`
   // array is the source of truth `/usage` renders from; the legacy top-level
   // fields don't expose these.
   scoped?: { label: string; group: string; window: UsageWindow }[];
@@ -191,15 +192,15 @@ async function getOAuthUsage(
   const d = (await res.json()) as any;
   const out: ClaudeUsage = { ok: true, plan: plan };
   if (route) out.route = { baseUrl: route.baseUrl, auth: routeAuth(route) };
-  if (d.five_hour)
-    out.fiveHour = { pct: d.five_hour.utilization ?? 0, resetsAt: d.five_hour.resets_at ?? null };
-  if (d.seven_day)
-    out.weekly = { pct: d.seven_day.utilization ?? 0, resetsAt: d.seven_day.resets_at ?? null };
+  if (typeof d.five_hour?.utilization === "number")
+    out.fiveHour = { pct: d.five_hour.utilization, resetsAt: d.five_hour.resets_at };
+  if (typeof d.seven_day?.utilization === "number")
+    out.weekly = { pct: d.seven_day.utilization, resetsAt: d.seven_day.resets_at };
 
   // Model/surface-scoped caps (e.g. Fable) live only in `limits[]`.
   if (Array.isArray(d.limits)) {
     const scoped = d.limits
-      .filter((l: any) => typeof l?.kind === "string" && l.kind.endsWith("_scoped"))
+      .filter((l: any) => typeof l?.kind === "string" && l.kind.endsWith("_scoped") && typeof l.percent === "number")
       .map((l: any) => {
         const model = l.scope?.model?.display_name;
         const surface = l.scope?.surface;
@@ -207,20 +208,20 @@ async function getOAuthUsage(
         return {
           label,
           group: l.group ?? "weekly",
-          window: { pct: l.percent ?? 0, resetsAt: l.resets_at ?? null },
+          window: { pct: l.percent, resetsAt: l.resets_at },
         };
       });
-    if (scoped.length) out.scoped = scoped;
+    out.scoped = scoped;
   }
 
   const eu = d.extra_usage;
-  if (eu?.is_enabled) {
+  if (eu?.is_enabled && typeof eu.utilization === "number") {
     const div = 10 ** (eu.decimal_places ?? 2);
     out.credits = {
-      pct: eu.utilization ?? 0,
-      used: (eu.used_credits ?? 0) / div,
-      limit: (eu.monthly_limit ?? 0) / div,
-      currency: eu.currency ?? "USD",
+      pct: eu.utilization,
+      used: typeof eu.used_credits === "number" ? eu.used_credits / div : undefined,
+      limit: typeof eu.monthly_limit === "number" ? eu.monthly_limit / div : undefined,
+      currency: eu.currency ?? undefined,
     };
   }
   return out;
@@ -596,8 +597,11 @@ async function getCodexSnapshot(): Promise<CodexUsage> {
   }
   if (best) {
     const last = best.rl;
-    const win = (w: any): UsageWindow | undefined =>
-      w ? { pct: w.used_percent ?? 0, resetsAt: w.resets_at ? w.resets_at * 1000 : null } : undefined;
+    const windows = [last.primary, last.secondary].map((w) =>
+      typeof w?.used_percent === "number"
+        ? { mins: w.window_minutes ?? 0, window: { pct: w.used_percent, resetsAt: w.resets_at ? w.resets_at * 1000 : null } }
+        : null,
+    );
 
     // Bucket by window_minutes, NOT by position. `primary`/`secondary` are just
     // slots, and Codex changes what it puts in them. On 2026-07-12 ~11:20 local,
@@ -610,11 +614,9 @@ async function getCodexSnapshot(): Promise<CodexUsage> {
     // window "resetting in 6d", which is the tell — and left weekly blank.
     // Classifying by each window's own duration is correct for both shapes, and
     // means the 5h row simply reappears by itself when OpenAI restores the cap.
-    const { fiveHour, weekly } = bucketCodexWindows(
-      [last.primary, last.secondary].map((w) => (w ? { mins: w.window_minutes ?? 0, window: win(w)! } : null)),
-    );
+    const { fiveHour, weekly } = bucketCodexWindows(windows);
 
-    return { ok: true, plan: last.plan_type, capturedAt: best.at, fiveHour, weekly };
+    return { ok: true, plan: last.plan_type ?? undefined, capturedAt: best.at, fiveHour, weekly };
   }
   return { ok: false, error: "no rate-limit snapshot yet — run codex once" };
 }
@@ -955,7 +957,7 @@ usage: ccmeter [--claude] [--codex] [--gemini] [--json | --check [--at N]]
                only these providers (any combination; default: all). The
                others aren't read, so a run waits on fewer servers
 
-  --json       machine-readable JSON (for scripts / pre-flight quota checks)
+  --json       snake_case JSON; resets_at is ISO-8601
   --check      one line and an exit code: 0 every window under --at (default 85),
                2 at least one at or over it (Claude 5h, weekly, scoped caps such as
                Fable; Codex 5h, weekly; Gemini's windows), 3 a provider could not be
@@ -973,7 +975,7 @@ the rate-limit headers on a one-token probe sent through that gateway
 
 Each run appends its readings to ~/.local/state/ccmeter/history.jsonl
 (CCMETER_HISTORY moves it, CCMETER_NO_HISTORY=1 turns it off); ccburn
-reads it to show how the windows moved.
+reads old and new rows to show how the windows moved.
 Codex numbers are a live read of account/rateLimits/read, from the running
 app-server daemon's socket when there is one, else from a short-lived
 \`codex app-server\`. If that fails, they are the latest snapshot
@@ -1092,7 +1094,7 @@ async function main() {
       ...(gemini && !gemini.absent ? { gemini } : {}),
       generatedAt: new Date().toISOString(),
     };
-    console.log(JSON.stringify(out, null, 2));
+    console.log(stringifyJson(out, 2));
     process.exit(anyRead ? 0 : 1);
   }
 

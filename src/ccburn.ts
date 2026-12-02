@@ -35,6 +35,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { readAntigravity, type AntigravityUsage } from "./lib/antigravity.ts";
 import { readHistory, type HistoryEntry } from "./lib/history.ts";
+import { stringifyJson } from "./lib/json.ts";
 import { codexPlanLabel, colorEnabled, makeStyle, type Style } from "./lib/format.ts";
 import { jsonlRecursive, readJsonl } from "./lib/walk.ts";
 
@@ -541,11 +542,12 @@ function collectGemini(since: number, sessions: Map<string, SessionInfo>): Spend
 function geminiWeekly(history: HistoryEntry[]): Map<string, WeeklyReading[]> {
   const groups = new Map<string, Map<number, WeeklyReading>>();
   for (const { at, gemini } of history) {
-    const t = gemini?.capturedAt ?? at;
+    const t = gemini?.captured_at_ms ?? gemini?.capturedAt ?? at;
     if (!Number.isFinite(t)) continue;
     for (const g of gemini?.groups ?? []) {
       if (!g.weekly || !Number.isFinite(g.weekly.pct)) continue;
-      const reset = typeof g.weekly.resetsAt === "string" ? Date.parse(g.weekly.resetsAt) : g.weekly.resetsAt;
+      const rawReset = g.weekly.resets_at ?? g.weekly.resetsAt;
+      const reset = typeof rawReset === "string" ? Date.parse(rawReset) : rawReset;
       const samples = groups.get(g.name) ?? new Map();
       // Several ccmeter calls can log the same cached reading.
       samples.set(t, { t, pct: g.weekly.pct, resetsAt: reset && reset > 0 ? reset : null });
@@ -577,7 +579,7 @@ function addSpend(sum: Amount, s: Spend): void {
 
 interface Report {
   provider: Provider;
-  since: number;
+  sinceMs: number;
   sinceWhy: string;
   model?: string; // --model filter, when given
   total: Amount & { calls: number };
@@ -587,14 +589,14 @@ interface Report {
   groups: (Amount & { key: string; share: number; calls: number; sessions: number })[];
   sessions: (Amount & {
     id: string;
-    from: number;
-    to: number;
+    fromMs: number;
+    toMs: number;
     model: string;
     project: string;
     caller: string;
     prompt: string;
   })[];
-  hours: (Amount & { hour: number; readings?: string })[];
+  hours: (Amount & { hourMs: number; readings?: string })[];
 }
 
 function build(
@@ -648,7 +650,7 @@ function build(
   const denom = metric(total) || 1;
   const report: Report = {
     provider,
-    since,
+    sinceMs: since,
     sinceWhy,
     ...(model ? { model } : {}),
     total,
@@ -672,8 +674,8 @@ function build(
         const info = sessions.get(id);
         return {
           id,
-          from: ps.from,
-          to: ps.to,
+          fromMs: ps.from,
+          toMs: ps.to,
           model: [...ps.models.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "?",
           project: info?.project ?? "?",
           // A Claude session's own spend and its subagents' add up to one row.
@@ -690,7 +692,7 @@ function build(
           usage: ps.usage,
         };
       }),
-    hours: [...hours.entries()].sort((a, b) => a[0] - b[0]).map(([hour, v]) => ({ hour, ...v })),
+    hours: [...hours.entries()].sort((a, b) => a[0] - b[0]).map(([hourMs, v]) => ({ hourMs, ...v })),
   };
 
   // What the meters themselves read in each hour: Codex's own snapshots, and
@@ -702,7 +704,7 @@ function build(
   };
   const multi = accounts.length > 1;
   for (const h of report.hours) {
-    const inHour = (t: number) => t >= Math.max(h.hour, since) && t < h.hour + 3600e3;
+    const inHour = (t: number) => t >= Math.max(h.hourMs, since) && t < h.hourMs + 3600e3;
     if (provider === "codex") {
       const parts = (multi ? accounts : [null]).flatMap((a) => {
         const v = readings.filter((r) => inHour(r.t) && (a === null || r.account === a)).map((r) => r.pct);
@@ -711,7 +713,7 @@ function build(
       if (parts.length) h.readings = `read weekly ${parts.join(" · ")}`;
     } else if (provider === "claude") {
       const es = history.filter((e) => e.claude && inHour(e.at));
-      const five = es.map((e) => e.claude!.fiveHour?.pct).filter((x): x is number => x != null);
+      const five = es.map((e) => (e.claude!.five_hour ?? e.claude!.fiveHour)?.pct).filter((x): x is number => x != null);
       const week = es.map((e) => e.claude!.weekly?.pct).filter((x): x is number => x != null);
       const parts = [five.length && `5h ${span(five)}`, week.length && `weekly ${span(week)}`].filter(Boolean);
       if (parts.length) h.readings = `read ${parts.join(" · ")}`;
@@ -772,7 +774,7 @@ function render(style: Style, r: Report, by: string, timeline: boolean): string[
       ? `${tokenCount(r.total.cost)}${r.total.usd === undefined ? "" : `${api(r.total)} at API rates`}`
       : `${usd(r.total.cost)} at API rates`;
   const lines = [
-    `${style.bold(title)}  ${style.dim(`· since ${clock(r.since)} (${r.sinceWhy})${r.model ? ` · ${r.model} calls only` : ""} · ${headline} · ${r.total.calls} calls`)}`,
+    `${style.bold(title)}  ${style.dim(`· since ${clock(r.sinceMs)} (${r.sinceWhy})${r.model ? ` · ${r.model} calls only` : ""} · ${headline} · ${r.total.calls} calls`)}`,
   ];
   if (!r.total.calls) return [...lines, `  ${style.dim("nothing spent in this window")}`];
   if (gemini) {
@@ -790,7 +792,7 @@ function render(style: Style, r: Report, by: string, timeline: boolean): string[
   lines.push(`  ${style.gray("top sessions")}`);
   for (const s of r.sessions) {
     lines.push(
-      `    ${amount(s)}  ${clock(s.from)}–${until(s.from, s.to)}  ${fit(gemini ? s.model : s.model.replace(/^claude-/, ""), gemini ? 24 : 12)} ${fit(s.project, 30)} ${style.dim(s.caller)}`,
+      `    ${amount(s)}  ${clock(s.fromMs)}–${until(s.fromMs, s.toMs)}  ${fit(gemini ? s.model : s.model.replace(/^claude-/, ""), gemini ? 24 : 12)} ${fit(s.project, 30)} ${style.dim(s.caller)}`,
     );
     if (s.prompt) lines.push(`${" ".repeat(codex ? 22 : 12)}${style.dim(`"${s.prompt.slice(0, 110)}${s.prompt.length > 110 ? "…" : ""}"`)}`);
   }
@@ -799,7 +801,7 @@ function render(style: Style, r: Report, by: string, timeline: boolean): string[
   const hours = timeline ? r.hours : [...r.hours].sort((a, b) => metric(b) - metric(a)).slice(0, 5);
   lines.push(`  ${style.gray(timeline ? "by hour" : "steepest hours")}`);
   for (const h of hours)
-    lines.push(`    ${clock(h.hour)}  ${amount(h)}  ${style.dim(h.readings ?? "")}`);
+    lines.push(`    ${clock(h.hourMs)}  ${amount(h)}  ${style.dim(h.readings ?? "")}`);
   return lines;
 }
 
@@ -818,7 +820,7 @@ usage: ccburn [--since 6h|2d|1w|DATE] [--by project|model|caller] [--model NAME]
   --top N      rows per table (default: 8)
   --timeline   every hour, instead of the five steepest
   --claude, --codex, --gemini   select providers (combine any)
-  --json       machine-readable
+  --json       snake_case JSON; numeric timestamps end in _ms
   -V, --version   print the version
 
 Claude spend is priced at Anthropic's API rates from local transcripts: an
@@ -896,7 +898,8 @@ async function main() {
     codexStarts.length > 1
       ? codexStarts.reduce<number | null>((m, s) => (s !== null && (m === null || s < m) ? s : m), null)
       : windowStart(codexData.readings.at(-1)?.resetsAt);
-  const claudeReset = windowStart([...history].reverse().find((e) => e.claude?.weekly)?.claude?.weekly?.resetsAt);
+  const claudeWeek = history.findLast((e) => e.claude?.weekly)?.claude?.weekly;
+  const claudeReset = windowStart(claudeWeek?.resets_at ?? claudeWeek?.resetsAt);
   const since = (reset: number | null): [number, string] =>
     explicit !== null ? [explicit, `--since ${values.since}`] : reset ? [reset, "weekly window"] : [now - WEEK_MS, "last 7 days"];
 
@@ -966,7 +969,7 @@ async function main() {
       }] : []);
       for (const hour of report.hours) {
         const parts = weekly.flatMap(({ name, from, samples }) => {
-          const seen = samples.filter((sample) => sample.t >= Math.max(hour.hour, from) && sample.t < hour.hour + 3600e3);
+          const seen = samples.filter((sample) => sample.t >= Math.max(hour.hourMs, from) && sample.t < hour.hourMs + 3600e3);
           return seen.length ? [`${name} ${geminiSpan(seen[0]!.pct, seen.at(-1)!.pct)}`] : [];
         });
         if (parts.length) hour.readings = `read weekly ${parts.join(" · ")}`;
@@ -978,7 +981,7 @@ async function main() {
   if (values.json) {
     const out: Record<string, Report> = {};
     for (const r of reports) out[r.provider] = r;
-    return console.log(JSON.stringify({ ...out, generatedAt: new Date(now).toISOString() }, null, 2));
+    return console.log(stringifyJson({ ...out, generatedAt: new Date(now).toISOString() }, 2));
   }
   const style = makeStyle(values["no-color"] ? false : colorEnabled());
   if (reports.length) console.log(reports.map((r) => render(style, r, values.by!, values.timeline!).join("\n")).join("\n\n"));

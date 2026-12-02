@@ -186,8 +186,10 @@ export function claudeRouteFromEnv(
 
 /** Which credential a route carries, for display and --json. */
 export function routeAuth(route: ClaudeRoute): string {
-  const sent = [route.authToken && "bearer", route.apiKey && "api-key"].filter(Boolean);
-  return sent.length ? sent.join("+") : route.oauthToken ? "oauth" : "login";
+  if (route.authToken && route.apiKey) return "bearer_and_api_key";
+  if (route.authToken) return "bearer";
+  if (route.apiKey) return "api_key";
+  return route.oauthToken ? "oauth" : "login";
 }
 
 export interface CodexCreds {

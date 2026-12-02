@@ -154,6 +154,10 @@ running total the endpoint reports; it carries no reset time, so a total that
 drops between readings marks the start of a new billing month. The file trims itself to the last 35 days
 past 8MB.
 
+JSON output and new history rows use snake_case keys. History's `at_ms` and
+`captured_at_ms` are Unix milliseconds. `resets_at` is ISO-8601 when provided.
+`ccburn` also reads older history rows.
+
 Exit status is non-zero only if *both* providers fail, which makes it safe to
 use as a gate in scripts.
 
@@ -253,12 +257,16 @@ were asked, and the steepest hours.
   `--model gpt-…` behind a proxy) log to Claude transcripts but spend Codex
   quota, so they count under Codex, with the same API-rate USD estimate.
 
+JSON uses snake_case.
+`generated_at` is ISO-8601. `since_ms`, `from_ms`, `to_ms` and `hour_ms`
+are Unix milliseconds. The keys `range.from` and `range.to` are percentages.
+
 JSON totals, groups, sessions and hours include `usd` where priced. The
 `cost` field is API-rate dollars for Claude, weighted tokens for Codex and
 total tokens including cached input for Gemini. Gemini also includes a
 `usage` breakdown with the same fields as Antigravity's stream JSON. Its
 `total_tokens` excludes cached input, and `output_tokens` includes thinking.
-`weeklyGroups` lists Gemini's sampled weekly ranges and attributed points per
+`weekly_groups` lists Gemini's sampled weekly ranges and attributed points per
 quota group.
 
 Only this machine's logs are read: usage from other machines, or from the
