@@ -131,29 +131,46 @@ test("ccburn JSON keys for Claude, Codex and Gemini", () => fixture(async (home,
 }));
 
 // agy 1.5.22+ answers `agy usage --json`; older agy only `-p /usage`, with the same envelope.
-test("ccmeter reads Gemini quota from agy usage, the older -p /usage, and a login without quota", () =>
+test("ccmeter reads Gemini quota from agy usage, the older -p /usage, and agy's errors", () =>
   fixture(async (home, put, cli) => {
     const usage = JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [{ name: "Gemini Models",
       buckets: [{ window: "weekly", remaining_fraction: 0.75, reset_time: reset }, { window: "5h", remaining_fraction: 1,
         reset_time: "1970-01-01T00:00:00Z" }] }] } } });
+    const NEW = "[usage][--json]", OLD = "[--output-format][json][-p=/usage]";
+    // Each stub logs its arguments, so the test sees every launch and what it was asked.
     const agy = async (script: string) => {
-      await put("agy", `#!/bin/sh\n${script}\n`);
+      await put("agy", `#!/bin/sh\nprintf '[%s]' "$@" >> "$HOME/agy.calls"; echo >> "$HOME/agy.calls"\n${script}\n`);
       await Bun.spawn(["chmod", "+x", join(home, "agy")]).exited;
       await rm(join(home, "ccmeter"), { recursive: true, force: true });
+      await rm(join(home, "agy.calls"), { force: true });
       // --codex too: its fixture snapshot always reads, so a Gemini error still exits 0.
-      return JSON.parse(await cli("ccmeter", "--codex", "--gemini", "--json")).gemini;
+      const gemini = JSON.parse(await cli("ccmeter", "--codex", "--gemini", "--json")).gemini;
+      return { gemini, calls: (await readFile(join(home, "agy.calls"), "utf8")).trim().split("\n") };
     };
-    for (const script of [
-      `[ "$1" = usage ] && [ "$2" = --json ] && printf '%s' '${usage}'`,
-      `[ "$1" = usage ] && { echo "unknown subcommand" >&2; exit 2; }; printf '%s' '${usage}'`,
-    ]) {
-      const gemini = await agy(script);
-      expect(gemini.ok).toBe(true);
-      expect(gemini.groups).toEqual([{ name: "Gemini Models", five_hour: { pct: 0 }, weekly: { pct: 25, resets_at: reset } }]);
+    const ok = { name: "Gemini Models", five_hour: { pct: 0 }, weekly: { pct: 25, resets_at: reset } };
+    const cases: [string, string[], (g: any) => void][] = [
+      [`[ "$#" = 2 ] && [ "$1" = usage ] && [ "$2" = --json ] && printf '%s' '${usage}' && exit 0; exit 9`, [NEW], (g) => expect(g.groups).toEqual([ok])],
+      // Older agy: help text on stdout, or an unknown-command error, then -p /usage.
+      [`[ "$1" = usage ] && { echo "Usage of agy:"; exit 0; }; [ "$#" = 3 ] && [ "$3" = -p=/usage ] && printf '%s' '${usage}'`, [NEW, OLD],
+        (g) => expect(g.groups).toEqual([ok])],
+      [`[ "$1" = usage ] && { echo 'Error: unknown command "usage"' >&2; exit 2; }; [ "$#" = 3 ] && [ "$3" = -p=/usage ] && printf '%s' '${usage}'`,
+        [NEW, OLD], (g) => expect(g.groups).toEqual([ok])],
+      [`echo "Error: no quota summary is available for this account" >&2; exit 1`, [NEW],
+        (g) => expect(g.error).toContain("Google AI plan account")],
+      [`echo "Error: Please sign in to view account usage." >&2; exit 1`, [NEW], (g) => expect(g.error).toContain("not logged in")],
+      // Not a sign-in problem, so agy's own words are shown.
+      [`[ "$1" = usage ] && exit 3; echo "Error: authentication service unavailable" >&2; exit 1`, [NEW, OLD],
+        (g) => expect(g.error).toBe("agy /usage: authentication service unavailable")],
+      // The other way round: -p says nothing, so what `agy usage` said is kept.
+      [`[ "$1" = usage ] && { echo "Error: authentication service unavailable" >&2; exit 1; }; exit 3`, [NEW, OLD],
+        (g) => expect(g.error).toBe("agy usage: authentication service unavailable")],
+      // JSON that isn't the usage envelope doesn't count as an answer.
+      [`[ "$1" = usage ] && { printf '%s' '{"status":"SUCCESS"}'; exit 0; }; printf '%s' '${usage}'`, [NEW, OLD],
+        (g) => expect(g.groups).toEqual([ok])],
+    ];
+    for (const [script, calls, check] of cases) {
+      const run = await agy(script);
+      expect(run.calls).toEqual(calls);
+      check(run.gemini);
     }
-    const gcp = await agy(`echo "Error: no quota summary is available for this account" >&2; exit 1`);
-    expect(gcp.ok).toBe(false);
-    expect(gcp.error).toContain("Google Cloud account");
-    const signin = await agy(`echo "Error: Please sign in to view account usage." >&2; exit 1`);
-    expect(signin.error).toContain("not logged in");
   }));

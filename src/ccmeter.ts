@@ -716,11 +716,15 @@ async function getGeminiDirect(): Promise<GeminiUsage | null> {
 }
 
 const AGY_NOT_LOGGED_IN = "agy is not logged in (or can't read its login here): run agy once to sign in";
+// The sign-in errors seen from agy 1.5.24: `agy usage` says "Please sign in to view account
+// usage", `agy -p` "authentication required. Run 'agy' to log in".
+const AGY_SIGN_IN_ERROR = /please sign in|authentication required/i;
 // A Google Cloud (authMethod=gcp, Workspace) sign-in, seen 2026-12-04: the quota endpoint
 // answers with one "All Models" group of per-model buckets that carry no window (5h or
-// weekly), and agy itself says "no quota summary is available for this account".
+// weekly); `agy usage` says "no quota summary is available for this account" and
+// `agy -p /usage` lists no groups.
 const AGY_NO_QUOTA =
-  "agy is signed in with a Google Cloud account, which reports no 5h/weekly windows: sign agy in with the Google AI plan account";
+  "agy reports no 5h/weekly quota windows for its login (a Google Cloud sign-in has none): sign agy in with the Google AI plan account";
 
 interface AgyRun {
   out: string;
@@ -728,10 +732,11 @@ interface AgyRun {
   absent?: boolean; // agy isn't installed
   loginRequired?: boolean; // it went for a browser sign-in and the guard stopped it
   timedOut?: boolean;
-  spawnError?: string;
+  spawnError?: string; // it couldn't be started, or a signal ended it
 }
 
-function runAgy(args: string[]): Promise<AgyRun> {
+/** One agy run, stopped at `deadline` (ms since the epoch). */
+function runAgy(args: string[], deadline: number): Promise<AgyRun> {
   return new Promise((resolve) => {
     const guard = loginGuard();
     const run: AgyRun = { out: "", err: "" };
@@ -746,7 +751,7 @@ function runAgy(args: string[]): Promise<AgyRun> {
       rmSync(guard.dir, { recursive: true, force: true });
       resolve(run);
     };
-    const timer = setTimeout(() => ((run.timedOut = true), finish()), GEMINI_TIMEOUT_MS);
+    const timer = setTimeout(() => ((run.timedOut = true), finish()), Math.max(0, deadline - Date.now()));
     try {
       child = spawn("agy", args, {
         cwd: tmpdir(),
@@ -764,7 +769,16 @@ function runAgy(args: string[]): Promise<AgyRun> {
     });
     child.stdout?.on("data", (c: Buffer) => (run.out += c.toString("utf8")));
     child.stderr?.on("data", (c: Buffer) => (run.err += c.toString("utf8")));
-    child.on("exit", finish);
+    // Output can still be arriving when the process exits, so wait for "close"; but a
+    // helper agy left behind can hold the pipes open, so give it only a moment past exit.
+    const ended = (signal: NodeJS.Signals | null) => {
+      if (signal && !existsSync(guard.marker)) run.spawnError = `agy was stopped by ${signal}`;
+    };
+    child.on("exit", (_code: number | null, signal: NodeJS.Signals | null) => {
+      ended(signal);
+      setTimeout(finish, 300);
+    });
+    child.on("close", (_code: number | null, signal: NodeJS.Signals | null) => (ended(signal), finish()));
   });
 }
 
@@ -775,34 +789,58 @@ function agyErrorLine(err: string): string | undefined {
 }
 
 /**
+ * The JSON envelope agy prints for `usage --json` and `-p /usage`, if that's what it
+ * printed: an error, or a success carrying the usage command's groups (possibly none).
+ */
+function agyEnvelope(out: string): any {
+  try {
+    const d = JSON.parse(out);
+    if (!d || typeof d !== "object" || typeof d.status !== "string") return undefined;
+    if (d.status !== "SUCCESS") return d;
+    return d.command?.name === "usage" && Array.isArray(d.command?.data?.groups) ? d : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Quota from agy itself: `agy usage --json` (1.5.22+, no conversation started),
  * else `agy -p /usage` for an agy too old to have the subcommand. Both print the
- * same envelope, with the groups under command.data.groups.
+ * same envelope, with the groups under command.data.groups. Both runs share one
+ * deadline.
  */
 async function getGeminiUsage(): Promise<GeminiUsage> {
-  let run = await runAgy(["usage", "--json"]);
+  const deadline = Date.now() + GEMINI_TIMEOUT_MS;
+  let run = await runAgy(["usage", "--json"], deadline);
   let label = "agy usage";
-  // An agy that knows `usage` either prints JSON or says "Error: …"; anything else
-  // (an older agy's complaint about the word) gets the print-mode route instead.
-  if (!run.absent && !run.loginRequired && !run.timedOut && !run.out.trim() && !agyErrorLine(run.err)) {
-    run = await runAgy(["--output-format", "json", "-p=/usage"]);
+  // `agy usage` answers with the envelope or one of its own errors. Anything else
+  // (help text, "unknown command", a silent failure) means an agy without the
+  // subcommand, which gets the print-mode route.
+  const knownError = (e: string | undefined) => !!e && (AGY_SIGN_IN_ERROR.test(e) || /no quota summary/i.test(e));
+  const answered = (r: AgyRun) => agyEnvelope(r.out) !== undefined || knownError(agyErrorLine(r.err));
+  if (!run.absent && !run.loginRequired && !run.timedOut && !run.spawnError && !answered(run)) {
+    const first = run;
+    run = await runAgy(["--output-format", "json", "-p=/usage"], deadline);
     label = "agy /usage";
+    // Neither route answered: keep what `agy usage` said, if it said anything.
+    if (!answered(run) && !run.loginRequired && agyErrorLine(first.err) && !agyErrorLine(run.err)) {
+      run = first;
+      label = "agy usage";
+    }
   }
   if (run.absent) return { ok: false, absent: true };
   if (run.loginRequired) return { ok: false, error: AGY_NOT_LOGGED_IN };
   if (run.timedOut) return { ok: false, error: `${label} did not answer in time` };
   if (run.spawnError) return { ok: false, error: run.spawnError };
-  let d: any;
-  try {
-    d = JSON.parse(run.out);
-  } catch {
+  const d = agyEnvelope(run.out);
+  if (!d) {
     const e = agyErrorLine(run.err);
-    if (e && /sign in|log ?in|authenticat/i.test(e)) return { ok: false, error: AGY_NOT_LOGGED_IN };
+    if (e && AGY_SIGN_IN_ERROR.test(e)) return { ok: false, error: AGY_NOT_LOGGED_IN };
     if (e && /no quota summary/i.test(e)) return { ok: false, error: AGY_NO_QUOTA };
     return { ok: false, error: e ? `${label}: ${e}` : `${label} gave no JSON` };
   }
-  if (d?.status !== "SUCCESS")
-    return { ok: false, error: `${label}: ${String(d?.error || d?.status || "failed").split("\n")[0]}` };
+  if (d.status !== "SUCCESS")
+    return { ok: false, error: `${label}: ${String(d.error || d.status || "failed").split("\n")[0]}` };
   const groups = geminiGroups(d.command?.data?.groups);
   return groups.length ? { ok: true, groups, capturedAt: Date.now(), via: "agy" } : { ok: false, error: AGY_NO_QUOTA };
 }
@@ -1034,12 +1072,14 @@ from ~/.codex rollout logs (as fresh as your last Codex turn).
 Gemini numbers are a live read of the quota endpoint the Antigravity CLI
 (agy) uses, with agy's token from the Keychain or token file. When that token
 is missing or about to expire, or the call is refused, they come from
-\`agy usage\` itself (no quota spent), which takes a second or more: the last
+\`agy usage --json\` itself (no quota spent; \`agy -p /usage\` when that gives neither
+quota nor a known error, as an agy without the subcommand would), which takes a
+second or more: the last
 reading shows at once ("read 2m ago") and a background refresh fetches the
 next, also renewing agy's token. A run waits only when there is no reading or it is
 over 30 minutes old. The section is left out where agy isn't installed. If agy
-can't read its login, ccmeter stops its sign-in attempt rather than let it
-open a browser, and reports Gemini as unreadable. A Google Cloud sign-in
+can't read its login, it says "Please sign in" (1.5.24), or starts a sign-in that
+ccmeter stops before it opens a browser; either way Gemini shows as unreadable. A Google Cloud sign-in
 reports no 5h/weekly windows: sign agy in with the Google AI plan account.`;
 
 async function main() {

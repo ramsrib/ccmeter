@@ -135,16 +135,20 @@ ccmeter --no-color
   a 5h and a weekly window; the Gemini group always shows, and the Claude/GPT group
   Antigravity also serves shows once it has been used. When the direct read can't be used
   (no token, one about to expire, a refused call), it falls back to
-  `agy usage --json` (agy 1.5.22+; `agy -p /usage` on older agy), which answers without
-  an agent turn or quota but takes a second or more to start: that path shows the last reading at once (`· read 2m ago`) and
-  refreshes it in the background (`~/.local/state/ccmeter/gemini.json`), which also
-  renews agy's token, and waits for `agy` only with no reading or one over 30 minutes
-  old. Logged out, or unable to read its login (the Keychain is locked over ssh), `agy`
-  starts a Google sign-in that opens a browser tab and then waits; ccmeter runs it with a
-  stub `open` first on `PATH` that catches that sign-in URL and stops `agy`, and reports
-  Gemini as not logged in instead; `--check` counts it as unreadable. A Google Cloud
-  (Workspace) sign-in reports per-model fractions with no 5h or weekly window, so ccmeter
-  says to sign `agy` in with the Google AI plan account instead. The section is left out where `agy` isn't installed.
+  `agy usage --json` (agy 1.5.22+). When agy answers that with neither the quota JSON nor
+  one of its own errors, as an agy without the subcommand would, ccmeter runs
+  `agy --output-format json -p /usage` instead; both share one 20-second limit. Neither
+  spends an agent turn or quota, but agy takes a second or more to start, so that path
+  shows the last reading at once (`· read 2m ago`) and refreshes it in the background
+  (`~/.local/state/ccmeter/gemini.json`), which also renews agy's token, and waits for
+  `agy` only with no reading or one over 30 minutes old. Unable to read its login (logged
+  out, or the Keychain locked to it), agy 1.5.24 says "Please sign in" and exits; older
+  agy, and possibly agy outside ssh, starts a Google sign-in that opens a browser tab
+  and waits. ccmeter puts a stub `open` first on agy's `PATH` that catches that sign-in
+  URL and stops `agy`. Either way it reports Gemini as not logged in, and `--check`
+  counts it as unreadable. A Google Cloud (Workspace) sign-in reports per-model fractions
+  with no 5h or weekly window, so ccmeter says to sign `agy` in with the Google AI plan
+  account instead. The section is left out where `agy` isn't installed.
 
 Every run appends its readings to `~/.local/state/ccmeter/history.jsonl`
 (`$XDG_STATE_HOME` is honoured; `CCMETER_HISTORY` moves the file,
