@@ -18,6 +18,10 @@ Then, inside Claude Code:
 /plugin install ccmeter --marketplace ramsrib/ccmeter
 ```
 
+What the CLIs touch: ccmeter reads each tool's own local login (Claude Code, Codex,
+Antigravity) to call that provider's usage endpoint, and keeps a local history file;
+ccburn and ctxmeter read local session transcripts. Nothing is sent anywhere else.
+
 Claude uses the skills on its own when they apply; you can also invoke them as
 `/ccmeter:ccmeter` and `/ccmeter:ctxmeter`. Source, CLI documentation and license:
 https://github.com/ramsrib/ccmeter (MIT).

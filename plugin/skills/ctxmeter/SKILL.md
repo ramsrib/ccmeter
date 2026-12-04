@@ -16,14 +16,17 @@ installing anything.
 
 ## Commands
 
-Name this session explicitly; without it, from outside a session, ctxmeter falls back
-to the newest transcript for the directory, which may be another session:
+Inside a Claude Code session, ctxmeter reads `$CLAUDE_CODE_SESSION_ID`, so it names
+this session exactly. Without it (a plain terminal) it falls back to the newest
+transcript for the directory and says it guessed; don't report a guessed reading as
+this session's.
 
 ```sh
-ctxmeter --session "${CLAUDE_SESSION_ID}"          # this session
-ctxmeter --session "${CLAUDE_SESSION_ID}" --json   # machine-readable
-ctxmeter --all                                     # sessions active in the last 24h
-ctxmeter --session "${CLAUDE_SESSION_ID}" --threshold 80   # exit 1 at or above 80%
+ctxmeter                      # this session
+ctxmeter --json               # machine-readable
+ctxmeter --all                # sessions active in the last 24h
+ctxmeter --session ID         # one specific session
+ctxmeter --threshold 80       # exit 1 at or above 80%
 ```
 
 Exit: 0 normal, 1 at or above `--threshold`, 2 usage could not be determined.
