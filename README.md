@@ -66,6 +66,20 @@ cd ccmeter && ./setup.sh          # symlinks the tools into ~/.local/bin
 
 Set `BIN_DIR=/somewhere/else ./setup.sh` to link them elsewhere.
 
+### Claude Code plugin
+
+The tools come with skills that teach Claude Code when to use them: `ccmeter` before
+long or parallel work and when you ask about limits, `ctxmeter` before pulling a lot into
+one session's context. Install the CLIs first (above), then, inside Claude Code:
+
+```
+/plugin install ccmeter --marketplace ramsrib/ccmeter
+```
+
+It asks which scope to install into (you, this project, or this repo's settings).
+On Claude Code older than 2.1.275, add the marketplace first:
+`/plugin marketplace add ramsrib/ccmeter`, then `/plugin install ccmeter@ccmeter`.
+
 Runs on **node ≥ 22.18** or **[bun](https://bun.sh)**, preferring bun when both
 are present (13ms startup vs 39ms). There is no build step and no dependencies —
 the tools are TypeScript executed directly, by bun natively or by node's type
@@ -163,8 +177,10 @@ JSON output and new history rows use snake_case keys. History's `at_ms` and
 `captured_at_ms` are Unix milliseconds. `resets_at` is ISO-8601 when provided.
 `ccburn` also reads older history rows.
 
-Exit status is non-zero only if *both* providers fail, which makes it safe to
-use as a gate in scripts.
+A plain or `--json` run exits 1 only when none of the picked providers could be
+read, and 0 otherwise. To gate on quota, use `--check` (0 all under `--at`, 2 one
+at or over it, 3 a provider unreadable). Without a provider flag, Gemini counts
+only where `agy` is installed.
 
 ## ctxmeter — context-window usage
 

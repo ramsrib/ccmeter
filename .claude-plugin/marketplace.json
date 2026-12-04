@@ -1,0 +1,15 @@
+{
+  "name": "ccmeter",
+  "description": "ccmeter and ctxmeter skills for Claude Code: subscription and context-window meters.",
+  "owner": {
+    "name": "ramsrib",
+    "url": "https://github.com/ramsrib"
+  },
+  "plugins": [
+    {
+      "name": "ccmeter",
+      "source": "./plugin",
+      "description": "Skills for the ccmeter and ctxmeter CLIs: check subscription usage (Claude, Codex, Gemini) before starting heavy work, and how full the session's context window is."
+    }
+  ]
+}
