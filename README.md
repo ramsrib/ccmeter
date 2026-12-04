@@ -66,6 +66,19 @@ cd ccmeter && ./setup.sh          # symlinks the tools into ~/.local/bin
 
 Set `BIN_DIR=/somewhere/else ./setup.sh` to link them elsewhere.
 
+### Claude Code plugin
+
+The tools come with skills that teach Claude Code when to use them: `ccmeter` before
+long or parallel work and when you ask about limits, `ctxmeter` before pulling a lot into
+one session's context. Install the CLIs first (above), then the plugin:
+
+```
+/plugin install ccmeter --marketplace ramsrib/ccmeter
+```
+
+On Claude Code older than 2.1.275, add the marketplace first:
+`/plugin marketplace add ramsrib/ccmeter`, then `/plugin install ccmeter@ccmeter`.
+
 Runs on **node ≥ 22.18** or **[bun](https://bun.sh)**, preferring bun when both
 are present (13ms startup vs 39ms). There is no build step and no dependencies —
 the tools are TypeScript executed directly, by bun natively or by node's type

@@ -1,0 +1,13 @@
+{
+  "name": "ccmeter",
+  "version": "0.2.20",
+  "description": "Skills for the ccmeter and ctxmeter CLIs: check subscription usage (Claude, Codex, Gemini) before starting heavy work, and how full the session's context window is.",
+  "author": {
+    "name": "ramsrib",
+    "url": "https://github.com/ramsrib"
+  },
+  "homepage": "https://github.com/ramsrib/ccmeter",
+  "repository": "https://github.com/ramsrib/ccmeter",
+  "license": "MIT",
+  "keywords": ["usage", "quota", "rate-limits", "context-window", "subscription"]
+}
