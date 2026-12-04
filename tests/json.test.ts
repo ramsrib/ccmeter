@@ -129,3 +129,31 @@ test("ccburn JSON keys for Claude, Codex and Gemini", () => fixture(async (home,
   }
   keys(json.gemini.total.usage, "input_tokens output_tokens thinking_tokens cache_read_tokens total_tokens");
 }));
+
+// agy 1.5.22+ answers `agy usage --json`; older agy only `-p /usage`, with the same envelope.
+test("ccmeter reads Gemini quota from agy usage, the older -p /usage, and a login without quota", () =>
+  fixture(async (home, put, cli) => {
+    const usage = JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [{ name: "Gemini Models",
+      buckets: [{ window: "weekly", remaining_fraction: 0.75, reset_time: reset }, { window: "5h", remaining_fraction: 1,
+        reset_time: "1970-01-01T00:00:00Z" }] }] } } });
+    const agy = async (script: string) => {
+      await put("agy", `#!/bin/sh\n${script}\n`);
+      await Bun.spawn(["chmod", "+x", join(home, "agy")]).exited;
+      await rm(join(home, "ccmeter"), { recursive: true, force: true });
+      // --codex too: its fixture snapshot always reads, so a Gemini error still exits 0.
+      return JSON.parse(await cli("ccmeter", "--codex", "--gemini", "--json")).gemini;
+    };
+    for (const script of [
+      `[ "$1" = usage ] && [ "$2" = --json ] && printf '%s' '${usage}'`,
+      `[ "$1" = usage ] && { echo "unknown subcommand" >&2; exit 2; }; printf '%s' '${usage}'`,
+    ]) {
+      const gemini = await agy(script);
+      expect(gemini.ok).toBe(true);
+      expect(gemini.groups).toEqual([{ name: "Gemini Models", five_hour: { pct: 0 }, weekly: { pct: 25, resets_at: reset } }]);
+    }
+    const gcp = await agy(`echo "Error: no quota summary is available for this account" >&2; exit 1`);
+    expect(gcp.ok).toBe(false);
+    expect(gcp.error).toContain("Google Cloud account");
+    const signin = await agy(`echo "Error: Please sign in to view account usage." >&2; exit 1`);
+    expect(signin.error).toContain("not logged in");
+  }));

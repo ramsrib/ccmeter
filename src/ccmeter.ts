@@ -19,8 +19,9 @@
  *            quota from (POST daily-cloudcode-pa.googleapis.com/v1internal:
  *            retrieveUserQuotaSummary) with agy's token from the Keychain or
  *            token file. When that can't be used (token absent or about to
- *            expire, a refused call), agy runs `agy -p /usage` in print mode,
- *            with no agent turn or quota spent. agy takes ~3 s to start, so
+ *            expire, a refused call), agy answers `agy usage --json` (1.5.22+;
+ *            `agy -p /usage` before that), with no agent turn or quota spent.
+ *            agy takes a second or more to start, so
  *            that path shows the last reading at once and refreshes it in the
  *            background (see getGemini), also renewing agy's token.
  *            agy starts a browser sign-in when it can't read its login, so it
@@ -115,7 +116,7 @@ interface GeminiUsage {
   groups?: GeminiGroup[];
   capturedAt?: number; // epoch ms of the read
   live?: boolean; // read during this run, not the cached reading
-  via?: "api" | "agy"; // the quota endpoint directly, or agy -p /usage
+  via?: "api" | "agy"; // the quota endpoint directly, or agy usage
 }
 
 // ---------------------------------------------------------------- Claude (live)
@@ -623,7 +624,7 @@ async function getCodexSnapshot(): Promise<CodexUsage> {
 
 // ----------------------------------------------------------------- Gemini (live)
 
-// `agy -p /usage` answers from the CLI's own quota read; a cold start is a few seconds.
+// `agy usage` answers from the CLI's own quota read in a second or two; a cold start takes longer.
 const GEMINI_TIMEOUT_MS = 20_000;
 
 /**
@@ -633,7 +634,9 @@ const GEMINI_TIMEOUT_MS = 20_000;
  * antigravity.google, which pops a browser tab, and then waits about a minute
  * for a sign-in nobody will do. agy finds the opener through PATH, so stubs
  * placed first catch that one URL, mark the run and stop agy, their parent.
- * Anything else goes on to the real command.
+ * Anything else goes on to the real command. `agy usage` (1.5.22+) was seen to
+ * say "Please sign in" and exit instead; the guard stays for the fallback and
+ * in case a logged-out `agy usage` ever opens a sign-in too.
  */
 function loginGuard(): { dir: string; marker: string } {
   const dir = mkdtempSync(join(tmpdir(), "ccmeter-agy-"));
@@ -712,53 +715,101 @@ async function getGeminiDirect(): Promise<GeminiUsage | null> {
   }
 }
 
-function getGeminiUsage(): Promise<GeminiUsage> {
+const AGY_NOT_LOGGED_IN = "agy is not logged in (or can't read its login here): run agy once to sign in";
+// A Google Cloud (authMethod=gcp, Workspace) sign-in, seen 2026-12-04: the quota endpoint
+// answers with one "All Models" group of per-model buckets that carry no window (5h or
+// weekly), and agy itself says "no quota summary is available for this account".
+const AGY_NO_QUOTA =
+  "agy is signed in with a Google Cloud account, which reports no 5h/weekly windows: sign agy in with the Google AI plan account";
+
+interface AgyRun {
+  out: string;
+  err: string;
+  absent?: boolean; // agy isn't installed
+  loginRequired?: boolean; // it went for a browser sign-in and the guard stopped it
+  timedOut?: boolean;
+  spawnError?: string;
+}
+
+function runAgy(args: string[]): Promise<AgyRun> {
   return new Promise((resolve) => {
     const guard = loginGuard();
-    let out = "";
+    const run: AgyRun = { out: "", err: "" };
     let settled = false;
     let child: ReturnType<typeof spawn>;
-    const finish = (u: GeminiUsage) => {
+    const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       child?.kill();
-      if (existsSync(guard.marker)) u = { ok: false, error: "agy is not logged in (or can't read its login here): run agy once to sign in" };
+      if (existsSync(guard.marker)) run.loginRequired = true;
       rmSync(guard.dir, { recursive: true, force: true });
-      resolve(u);
+      resolve(run);
     };
-    const timer = setTimeout(() => finish({ ok: false, error: "agy did not answer /usage in time" }), GEMINI_TIMEOUT_MS);
+    const timer = setTimeout(() => ((run.timedOut = true), finish()), GEMINI_TIMEOUT_MS);
     try {
-      child = spawn("agy", ["--output-format", "json", "-p=/usage"], {
+      child = spawn("agy", args, {
         cwd: tmpdir(),
         env: { ...process.env, PATH: `${guard.dir}:${process.env.PATH ?? ""}` },
-        stdio: ["ignore", "pipe", "ignore"],
+        stdio: ["ignore", "pipe", "pipe"],
       });
     } catch {
-      return finish({ ok: false, absent: true });
+      run.absent = true;
+      return finish();
     }
-    child.on("error", (e: NodeJS.ErrnoException) =>
-      finish(e.code === "ENOENT" ? { ok: false, absent: true } : { ok: false, error: e.message }),
-    );
-    child.stdout?.on("data", (c: Buffer) => (out += c.toString("utf8")));
-    child.on("exit", () => {
-      let d: any;
-      try {
-        d = JSON.parse(out);
-      } catch {
-        return finish({ ok: false, error: "agy /usage gave no JSON" });
-      }
-      if (d?.status !== "SUCCESS")
-        return finish({ ok: false, error: `agy /usage: ${String(d?.error || d?.status || "failed").split("\n")[0]}` });
-      const groups = geminiGroups(d.command?.data?.groups);
-      finish(groups.length ? { ok: true, groups, capturedAt: Date.now(), via: "agy" } : { ok: false, error: "agy /usage listed no quota windows" });
+    child.on("error", (e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT") run.absent = true;
+      else run.spawnError = e.message;
+      finish();
     });
+    child.stdout?.on("data", (c: Buffer) => (run.out += c.toString("utf8")));
+    child.stderr?.on("data", (c: Buffer) => (run.err += c.toString("utf8")));
+    child.on("exit", finish);
   });
+}
+
+/** agy's own error line ("Error: …"), without the prefix, if it printed one. */
+function agyErrorLine(err: string): string | undefined {
+  const line = err.split("\n").find((l) => /^Error:/i.test(l.trim()));
+  return line?.trim().replace(/^Error:\s*/i, "");
+}
+
+/**
+ * Quota from agy itself: `agy usage --json` (1.5.22+, no conversation started),
+ * else `agy -p /usage` for an agy too old to have the subcommand. Both print the
+ * same envelope, with the groups under command.data.groups.
+ */
+async function getGeminiUsage(): Promise<GeminiUsage> {
+  let run = await runAgy(["usage", "--json"]);
+  let label = "agy usage";
+  // An agy that knows `usage` either prints JSON or says "Error: …"; anything else
+  // (an older agy's complaint about the word) gets the print-mode route instead.
+  if (!run.absent && !run.loginRequired && !run.timedOut && !run.out.trim() && !agyErrorLine(run.err)) {
+    run = await runAgy(["--output-format", "json", "-p=/usage"]);
+    label = "agy /usage";
+  }
+  if (run.absent) return { ok: false, absent: true };
+  if (run.loginRequired) return { ok: false, error: AGY_NOT_LOGGED_IN };
+  if (run.timedOut) return { ok: false, error: `${label} did not answer in time` };
+  if (run.spawnError) return { ok: false, error: run.spawnError };
+  let d: any;
+  try {
+    d = JSON.parse(run.out);
+  } catch {
+    const e = agyErrorLine(run.err);
+    if (e && /sign in|log ?in|authenticat/i.test(e)) return { ok: false, error: AGY_NOT_LOGGED_IN };
+    if (e && /no quota summary/i.test(e)) return { ok: false, error: AGY_NO_QUOTA };
+    return { ok: false, error: e ? `${label}: ${e}` : `${label} gave no JSON` };
+  }
+  if (d?.status !== "SUCCESS")
+    return { ok: false, error: `${label}: ${String(d?.error || d?.status || "failed").split("\n")[0]}` };
+  const groups = geminiGroups(d.command?.data?.groups);
+  return groups.length ? { ok: true, groups, capturedAt: Date.now(), via: "agy" } : { ok: false, error: AGY_NO_QUOTA };
 }
 
 // ------------------------------------------------- Gemini (direct, else agy behind a cache)
 
-// Without the direct read, agy needs ~3 s to answer, against well under a second
+// Without the direct read, agy needs 1-3 s to answer, against well under a second
 // for everything else, so a run shows the last reading at once and leaves a
 // detached `ccmeter --refresh-gemini` to fetch the next one. A run reads before printing only when
 // there is no reading yet or it is too old to stand in for the current numbers.
@@ -983,12 +1034,13 @@ from ~/.codex rollout logs (as fresh as your last Codex turn).
 Gemini numbers are a live read of the quota endpoint the Antigravity CLI
 (agy) uses, with agy's token from the Keychain or token file. When that token
 is missing or about to expire, or the call is refused, they come from
-\`agy -p /usage\` itself (no quota spent), which takes a few seconds: the last
+\`agy usage\` itself (no quota spent), which takes a second or more: the last
 reading shows at once ("read 2m ago") and a background refresh fetches the
 next, also renewing agy's token. A run waits only when there is no reading or it is
 over 30 minutes old. The section is left out where agy isn't installed. If agy
 can't read its login, ccmeter stops its sign-in attempt rather than let it
-open a browser, and reports Gemini as unreadable.`;
+open a browser, and reports Gemini as unreadable. A Google Cloud sign-in
+reports no 5h/weekly windows: sign agy in with the Google AI plan account.`;
 
 async function main() {
   const { values } = parseArgs({
