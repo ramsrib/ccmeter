@@ -129,34 +129,50 @@ export function money(amount: number, currency: string): string {
 
 /**
  * Codex reports its plan as the ChatGPT backend's id (`chatgpt_plan_type`), e.g.
- * `self_serve_business_prolite`. Show the name a person would recognise. The ids
- * are the `PlanType` variants in the Codex CLI (0.169); an id added after that
- * falls through to its words, so it still reads, just less tidily.
+ * `self_serve_business_prolite`. Show the name Codex's own `/status` gives it
+ * (`codex-rs/tui/src/subscription.rs`, openai/codex main, 2026-12-09), which is
+ * also OpenAI's: `prolite` launched as Pro 100, and `business` is an Enterprise
+ * plan since Team was renamed Business. Temple uses the same table.
  */
 const CODEX_PLANS: Record<string, string> = {
   free: "Free",
   go: "Go",
   plus: "Plus",
-  pro: "Pro",
-  prolite: "Pro Lite",
-  promax: "Pro Max",
-  team: "Team",
-  business: "Business",
-  self_serve_business_prolite: "Business Pro Lite",
-  self_serve_business_usage_based: "Business usage-based",
+  pro: "Pro 200",
+  prolite: "Pro 100",
+  promax: "Pro 500",
+  team: "Business",
+  self_serve_business_usage_based: "Business",
+  self_serve_business_prolite: "Business Premium",
+  business: "Enterprise",
   enterprise: "Enterprise",
   ent26: "Enterprise",
-  enterprise_cbp_automation: "Enterprise",
-  enterprise_cbp_usage_based: "Enterprise usage-based",
+  hc: "Enterprise",
+  hc_consumption: "Enterprise",
+  law: "Enterprise",
+  finserv: "Enterprise",
+  enterprise_cbp_usage_based: "Enterprise",
+  enterprise_cbp_automation: "Enterprise (Automation)",
   edu: "Edu",
   education: "Edu",
   edu_plus: "Edu Plus",
   edu_pro: "Edu Pro",
-  sci: "Sci",
-  sci_plus: "Sci Plus",
+  sci: "Academic Researchers",
+  sci_plus: "Academic Researchers Plus",
 };
 
+/**
+ * An id Codex doesn't list yet reads as title-cased words, without the
+ * `self_serve_` billing prefix. Codex's own "unknown" is no plan at all.
+ */
 export function codexPlanLabel(plan: string | undefined): string | undefined {
-  if (!plan) return plan;
-  return CODEX_PLANS[plan] ?? plan.replace(/_/g, " ");
+  const id = plan?.trim().toLowerCase();
+  if (!id || id === "unknown") return undefined;
+  if (CODEX_PLANS[id]) return CODEX_PLANS[id];
+  return id
+    .replace(/^self_serve_/, "")
+    .split("_")
+    .filter(Boolean)
+    .map((w) => w[0]!.toUpperCase() + w.slice(1))
+    .join(" ");
 }
