@@ -1158,8 +1158,21 @@ async function refreshGemini(): Promise<GeminiUsage> {
   return stamped;
 }
 
-/** Start a detached refresh unless one started within GEMINI_LOCK_MS. */
+/** Whether agy said it can't answer (signed out, no windows) within GEMINI_AGY_FIRST_MS. */
+function agyRefusedLately(): boolean {
+  try {
+    return Date.now() - statSync(geminiRefusedPath()).mtimeMs < GEMINI_AGY_FIRST_MS;
+  } catch {
+    return false; // never refused
+  }
+}
+
+/**
+ * Start a detached refresh unless one started within GEMINI_LOCK_MS, or agy
+ * lately said it can't answer (then not again until that is GEMINI_AGY_FIRST_MS old).
+ */
 function refreshGeminiBehind(): void {
+  if (agyRefusedLately()) return;
   const lock = `${geminiCachePath()}.refresh`;
   try {
     if (Date.now() - statSync(lock).mtimeMs < GEMINI_LOCK_MS) return;
@@ -1217,15 +1230,8 @@ async function getGemini(): Promise<GeminiUsage> {
   }
   const direct = await getGeminiDirect();
   if (direct) {
-    // Ask agy behind the run, unless it just said it can't answer (signed out,
-    // no windows): then not again until that answer is GEMINI_AGY_FIRST_MS old.
-    let agyRefused = false;
-    try {
-      agyRefused = Date.now() - statSync(geminiRefusedPath()).mtimeMs < GEMINI_AGY_FIRST_MS;
-    } catch {
-      // never refused
-    }
-    if (!agyRefused && onPath("agy")) refreshGeminiBehind();
+    // Ask agy behind the run (refreshGeminiBehind holds back after a refusal).
+    if (onPath("agy")) refreshGeminiBehind();
     // Kept so that a later run that has to fall back has a recent reading to show at once,
     // unless agy wrote a reading of its own while this one was in flight.
     const now = readGeminiCache();

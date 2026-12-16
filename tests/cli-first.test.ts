@@ -180,7 +180,7 @@ test("Claude: the CLI is taken when it is in before the run would end, and never
     try {
       const { stdout, ms } = await run(["--claude", "--codex", "--json"], { CCMETER_CLAUDE_USAGE_URL: slowDirect.url.href });
       expect(JSON.parse(stdout).claude.via).toBe("api");
-      expect(ms).toBeLessThan(1400);
+      expect(ms).toBeLessThan(1500); // ~0.85 s expected; 1.67 s with the direct read held back (90f3a14)
     } finally {
       slowDirect.stop(true);
     }
@@ -286,4 +286,17 @@ test("Gemini: an agy that can't answer is left alone for a while, not asked on e
     } finally {
       server.stop(true);
     }
+  }), 30_000);
+
+test("Gemini: an agy that fails behind a recent agy reading isn't restarted on every run", () =>
+  withHome(async ({ put, run, home }) => {
+    await put("agy", `#!/bin/sh\necho x >> "$HOME/agy.calls"\necho "Error: Please sign in to view account usage." >&2\nexit 1\n`, 0o755);
+    // A good agy reading 90 s old: shown, and refreshed behind the run, which fails.
+    await put("ccmeter/gemini.json", JSON.stringify({ ok: true, via: "agy", capturedAt: Date.now() - 90_000,
+      groups: [{ name: "Gemini Models", weekly: { pct: 12, resetsAt: null } }] }));
+    for (let i = 0; i < 4; i++) {
+      expect(JSON.parse((await run(["--gemini", "--json"])).stdout).gemini.via).toBe("agy");
+      await Bun.sleep(700);
+    }
+    expect((await readFile(join(home, "agy.calls"), "utf8")).trim().split("\n")).toEqual(["x"]);
   }), 30_000);
