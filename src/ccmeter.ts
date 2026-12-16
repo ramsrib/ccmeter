@@ -2,10 +2,12 @@
 /**
  * ccmeter — at-a-glance subscription usage for Claude (Code), Codex and Gemini.
  *
- *   Claude : live, authoritative read of the undocumented OAuth usage endpoint
- *            (GET api.anthropic.com/api/oauth/usage) using the Claude Code
- *            OAuth token from the Keychain / ~/.claude. Shows 5h + weekly
- *            utilization and, when enabled, extra-usage credit spend.
+ *   Claude : live, from Claude Code's own `get_usage` (getClaudeCli), with a
+ *            direct read of the undocumented OAuth usage endpoint
+ *            (GET api.anthropic.com/api/oauth/usage, the Claude Code token from
+ *            the Keychain / ~/.claude) alongside it for whenever the CLI is
+ *            slower than the run or can't answer (getClaudeLogin). Shows 5h +
+ *            weekly utilization and, when enabled, extra-usage credit spend.
  *            When ANTHROPIC_BASE_URL routes Claude Code through a gateway, it
  *            meters that route instead (see getGatewayUsage).
  *   Codex  : live, account/rateLimits/read (the numbers the TUI `/status`
@@ -15,15 +17,14 @@
  *            old, logged out, offline), the most recent rate-limit snapshot
  *            Codex persisted to its rollout logs (~/.codex/sessions/**.jsonl),
  *            which is only as fresh as the last Codex turn on this machine.
- *   Gemini : live, from the endpoint the Antigravity CLI (agy) reads its own
- *            quota from (POST daily-cloudcode-pa.googleapis.com/v1internal:
- *            retrieveUserQuotaSummary) with agy's token from the Keychain or
- *            token file. When that can't be used (token absent or about to
- *            expire, a refused call), agy answers `agy usage --json` (1.5.22+;
- *            `agy -p /usage` before that), with no agent turn or quota spent.
- *            agy takes a second or more to start, so
- *            that path shows the last reading at once and refreshes it in the
- *            background (see getGemini), also renewing agy's token.
+ *            Free rate-limit resets OpenAI granted are shown, never redeemed.
+ *   Gemini : from `agy usage --json` (1.5.22+; `agy -p /usage` before that),
+ *            with no agent turn or quota spent. agy takes ~2 s, so a recent agy
+ *            reading is shown at once and refreshed in the background; without
+ *            one, the run reads the endpoint agy reads its own quota from (POST
+ *            daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary)
+ *            with agy's token from the Keychain or token file, and asks agy
+ *            behind it (see getGemini).
  *            agy starts a browser sign-in when it can't read its login, so it
  *            runs behind a guard that stops it instead. Left out entirely where
  *            neither agy nor its token exists.
@@ -48,6 +49,7 @@ import {
   colorEnabled,
   fmtReset,
   humanAgo,
+  humanDelta,
   makeStyle,
   money,
   pct,
@@ -56,7 +58,8 @@ import {
   type Style,
 } from "./lib/format.ts";
 
-const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
+// CCMETER_CLAUDE_USAGE_URL and CCMETER_GEMINI_QUOTA_URL point the direct reads at a stand-in (tests).
+const CLAUDE_USAGE_URL = process.env.CCMETER_CLAUDE_USAGE_URL || "https://api.anthropic.com/api/oauth/usage";
 // The endpoint hard-429s (or 401s) without a claude-code User-Agent. The exact
 // version isn't significant — only the shape — so a constant avoids spawning
 // `claude --version` on every run. Bump if Anthropic ever tightens this.
@@ -80,6 +83,8 @@ interface ClaudeUsage {
   plan?: string;
   // Present when the numbers came from ANTHROPIC_* rather than the Keychain login.
   route?: { baseUrl: string; auth: string };
+  // For the claude.ai login: Claude Code's own get_usage, or the direct read.
+  via?: "cli" | "api";
   fiveHour?: UsageWindow;
   weekly?: UsageWindow;
   // Per-model / per-surface caps (e.g. Fable) that draw down a parent window
@@ -101,6 +106,14 @@ interface CodexUsage {
   live?: boolean; // read from OpenAI just now, not a rollout-log snapshot
   fiveHour?: UsageWindow;
   weekly?: UsageWindow;
+  // Free full resets OpenAI grants (`rateLimitResetCredits`); live reads only,
+  // since the rollout snapshot doesn't carry them.
+  resetCredits?: CodexResetCredits;
+}
+
+interface CodexResetCredits {
+  availableCount: number;
+  credits: { title?: string; status: string; resetType?: string; grantedAt?: string; expiresAt?: string }[];
 }
 
 interface GeminiGroup {
@@ -127,7 +140,7 @@ interface GeminiUsage {
  * it's whatever the env names, which is the account an agent in a gateway-routed
  * session is spending, not necessarily the one `claude login` holds.
  */
-async function getClaudeUsage(direct: boolean): Promise<ClaudeUsage> {
+async function getClaudeUsage(direct: boolean, others: Promise<unknown> = Promise.resolve()): Promise<ClaudeUsage> {
   const route = direct ? null : claudeRouteFromEnv();
   if (route && "error" in route) return { ok: false, error: route.error };
 
@@ -160,9 +173,35 @@ async function getClaudeUsage(direct: boolean): Promise<ClaudeUsage> {
       route: { baseUrl: route.baseUrl, auth: routeAuth(route) },
     };
 
-  const creds = await loadClaudeCreds();
-  if (!creds) return { ok: false, error: "not logged in — run: claude login" };
-  return getOAuthUsage(creds.token, creds.subscriptionType);
+  return getClaudeLogin(direct, others);
+}
+
+const NOT_LOGGED_IN = "not logged in — run: claude login";
+
+/**
+ * The claude.ai login's usage, asked of Claude Code first (getClaudeCli), which
+ * reads and refreshes its own sign-in, so nothing here depends on reading the
+ * Keychain. The direct read (the login's token from the Keychain or
+ * ~/.claude, then the usage endpoint) runs alongside it, and the CLI's answer
+ * is waited for only as long as the run is waiting anyway: until the direct
+ * read and the other providers are done. A CLI answer that arrives later is
+ * dropped for the direct one, so asking the CLI never makes a run slower. When
+ * the direct read fails (no token it can read, a locked Keychain), the CLI's
+ * answer is the only one, and the run waits for it.
+ */
+async function getClaudeLogin(direct: boolean, others: Promise<unknown>): Promise<ClaudeUsage> {
+  const cli = getClaudeCli(direct);
+  const read = await (async (): Promise<ClaudeUsage> => {
+    const creds = await loadClaudeCreds();
+    if (!creds) return { ok: false, error: NOT_LOGGED_IN };
+    return getOAuthUsage(creds.token, creds.subscriptionType);
+  })();
+  // Promise.race takes the first settled entry in order, so a CLI answer already in beats `others`.
+  const asked = read.ok ? await Promise.race([cli.answer, others.then(() => null)]) : await cli.answer;
+  cli.stop();
+  if (asked?.ok) return { ...asked, via: "cli" };
+  if (read.ok) return { ...read, via: "api" };
+  return asked ?? read;
 }
 
 async function getOAuthUsage(
@@ -190,9 +229,14 @@ async function getOAuthUsage(
     return { ok: false, error: "token expired — run: claude login", plan: plan };
   if (!res.ok) return { ok: false, error: `HTTP ${res.status}`, plan: plan };
 
-  const d = (await res.json()) as any;
-  const out: ClaudeUsage = { ok: true, plan: plan };
+  const out = claudeUsageFromPayload((await res.json()) as any, plan);
   if (route) out.route = { baseUrl: route.baseUrl, auth: routeAuth(route) };
+  return out;
+}
+
+/** The usage endpoint's payload (also what Claude Code's `get_usage` returns) as usage. */
+function claudeUsageFromPayload(d: any, plan: string | undefined): ClaudeUsage {
+  const out: ClaudeUsage = { ok: true, plan: plan };
   if (typeof d.five_hour?.utilization === "number")
     out.fiveHour = { pct: d.five_hour.utilization, resetsAt: d.five_hour.resets_at };
   if (typeof d.seven_day?.utilization === "number")
@@ -213,6 +257,16 @@ async function getOAuthUsage(
         };
       });
     out.scoped = scoped;
+  } else if (Array.isArray(d.model_scoped)) {
+    // The other shape the endpoint answers in (seen 2026-12-16, alternating with
+    // `limits[]` for the same account): weekly per-model caps, no group named.
+    out.scoped = d.model_scoped
+      .filter((m: any) => typeof m?.utilization === "number")
+      .map((m: any) => ({
+        label: m.display_name ?? "scoped",
+        group: "weekly",
+        window: { pct: m.utilization, resetsAt: m.resets_at },
+      }));
   }
 
   const eu = d.extra_usage;
@@ -226,6 +280,121 @@ async function getOAuthUsage(
     };
   }
   return out;
+}
+
+// ------------------------------------------------------------ Claude (its CLI)
+
+// Print mode, stream-json both ways, two control requests and no prompt: nothing
+// is sent to a model. Nothing of the user's runs either: no hooks, no MCP servers
+// (claude.ai's included), no session saved, and an empty folder for a project.
+// The same probe as Temple's usage meter (ADR-059 there); measured 2026-12-16,
+// claude 2.1.348: answers in 0.3 to 0.5 s.
+const CLAUDE_CLI_ARGS = [
+  "-p",
+  "--input-format",
+  "stream-json",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--no-session-persistence",
+  "--strict-mcp-config",
+  "--settings",
+  '{"disableAllHooks":true}',
+];
+const CLAUDE_CLI_TIMEOUT_MS = 10_000;
+// The initialize answer alone is ~47 KB: it lists every command, model and agent.
+const CLAUDE_CLI_OUTPUT_LIMIT = 4 * 1024 * 1024;
+// What --direct ignores, so the CLI it asks uses the claude.ai login too.
+const CLAUDE_ROUTE_ENV = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
+
+/**
+ * Ask Claude Code for the login's usage over its control channel: `initialize`
+ * (whose `account` says which sign-in it is using) and `get_usage` (the usage
+ * endpoint's payload, read with that sign-in). The answer is usage when
+ * get_usage has windows; "not logged in" when the account report says there is
+ * no sign-in at all; otherwise null (no `claude`, one too old for get_usage, an
+ * API key or another provider, a timeout), and the direct read stands.
+ * `get_usage` is marked experimental by Anthropic, hence the direct read behind it.
+ */
+function getClaudeCli(direct: boolean): { answer: Promise<ClaudeUsage | null>; stop: () => void } {
+  if (process.env.CCMETER_CLAUDE_CLI === "0") return { answer: Promise.resolve(null), stop: () => {} };
+  let stop = () => {};
+  const answer = new Promise<ClaudeUsage | null>((resolve) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "false" };
+    if (direct) for (const k of CLAUDE_ROUTE_ENV) delete env[k];
+    let cwd: string;
+    try {
+      cwd = mkdtempSync(join(tmpdir(), "ccmeter-claude-"));
+    } catch {
+      return resolve(null);
+    }
+    let settled = false;
+    let child: ReturnType<typeof spawn> | undefined;
+    let account: any;
+    let accountSeen = false;
+    let usage: any;
+    let usageSeen = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child?.kill();
+      rmSync(cwd, { recursive: true, force: true });
+      if (usage?.rate_limits_available && usage.rate_limits && typeof usage.rate_limits === "object") {
+        const u = claudeUsageFromPayload(usage.rate_limits, usage.subscription_type ?? account?.subscriptionType ?? undefined);
+        if (u.fiveHour || u.weekly) return resolve(u);
+      }
+      if (accountSeen && account?.tokenSource === "none" && !account?.apiKeySource) return resolve({ ok: false, error: NOT_LOGGED_IN });
+      resolve(null);
+    };
+    stop = finish;
+    const timer = setTimeout(finish, CLAUDE_CLI_TIMEOUT_MS);
+    try {
+      child = spawn("claude", CLAUDE_CLI_ARGS, { cwd, env, stdio: ["pipe", "pipe", "ignore"] });
+    } catch {
+      return finish();
+    }
+    child.on("error", finish);
+    child.on("close", finish);
+    child.stdin?.on("error", () => {});
+    // Claude Code exits on end of input before it answers, so stdin stays open until finish.
+    child.stdin?.write(
+      JSON.stringify({ type: "control_request", request_id: "ccmeter-initialize", request: { subtype: "initialize" } }) +
+        "\n" +
+        JSON.stringify({ type: "control_request", request_id: "ccmeter-usage", request: { subtype: "get_usage", skip_behaviors: true } }) +
+        "\n",
+    );
+    let buf = "";
+    let seen = 0;
+    child.stdout?.on("data", (chunk: Buffer) => {
+      seen += chunk.length;
+      if (seen > CLAUDE_CLI_OUTPUT_LIMIT) return finish();
+      buf += chunk.toString("utf8");
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.includes('"control_response"')) continue;
+        let r: any;
+        try {
+          r = JSON.parse(line)?.response;
+        } catch {
+          continue;
+        }
+        const ok = r?.subtype === "success";
+        if (r?.request_id === "ccmeter-initialize") {
+          accountSeen = true;
+          account = ok ? r.response?.account : undefined;
+        } else if (r?.request_id === "ccmeter-usage") {
+          usageSeen = true;
+          usage = ok ? r.response : undefined;
+        }
+        // Usage with windows needs nothing more; anything else waits for the account report.
+        if (usageSeen && (accountSeen || usage?.rate_limits_available)) return finish();
+      }
+    });
+  });
+  return { answer, stop: () => stop() };
 }
 
 // ------------------------------------------------------------ Claude (gateway)
@@ -356,7 +525,37 @@ function codexRateLimits(result: any): CodexUsage | null {
         }
       : null;
   const { fiveHour, weekly } = bucketCodexWindows([win(rl.primary), win(rl.secondary)]);
-  return { ok: true, live: true, plan: rl.planType ?? undefined, capturedAt: Date.now(), fiveHour, weekly };
+  const resetCredits = codexResetCredits(result?.rateLimitResetCredits);
+  return {
+    ok: true,
+    live: true,
+    plan: rl.planType ?? undefined,
+    capturedAt: Date.now(),
+    fiveHour,
+    weekly,
+    ...(resetCredits ? { resetCredits } : {}),
+  };
+}
+
+/**
+ * `rateLimitResetCredits` from the same reply: {availableCount, credits: [{id,
+ * resetType, status, grantedAt, expiresAt, title, description}]}, times in epoch
+ * seconds (Codex 0.178, 2026-12-16). Redeeming one is `account/rateLimitResetCredit/consume`,
+ * which ccmeter never calls: a reset can't be given back.
+ */
+function codexResetCredits(raw: any): CodexResetCredits | undefined {
+  if (!raw || typeof raw !== "object" || typeof raw.availableCount !== "number") return undefined;
+  const iso = (v: unknown) => (typeof v === "number" && v > 0 ? new Date(v * 1000).toISOString() : undefined);
+  const credits = (Array.isArray(raw.credits) ? raw.credits : [])
+    .filter((c: any) => c && typeof c === "object" && typeof c.status === "string")
+    .map((c: any) => ({
+      ...(typeof c.title === "string" ? { title: c.title } : {}),
+      status: c.status,
+      ...(typeof c.resetType === "string" ? { resetType: c.resetType } : {}),
+      ...(iso(c.grantedAt) ? { grantedAt: iso(c.grantedAt) } : {}),
+      ...(iso(c.expiresAt) ? { expiresAt: iso(c.expiresAt) } : {}),
+    }));
+  return { availableCount: raw.availableCount, credits };
 }
 
 const CODEX_DAEMON_SOCKET = join(homedir(), ".codex", "app-server-control", "app-server-control.sock");
@@ -684,7 +883,8 @@ function geminiGroups(raw: unknown): GeminiGroup[] {
   return groups;
 }
 
-const GEMINI_QUOTA_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+const GEMINI_QUOTA_URL =
+  process.env.CCMETER_GEMINI_QUOTA_URL || "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 // The endpoint serves a consumer (Google AI plan) login's quota only to a caller
 // whose User-Agent starts with agy's product token; anything else is treated as
 // an enterprise client and refused (403 SUBSCRIPTION_REQUIRED). The version and
@@ -913,16 +1113,50 @@ function refreshGeminiBehind(): void {
   }
 }
 
+// An agy reading this recent is shown ahead of the direct read (and refreshed
+// behind the run once it is GEMINI_FRESH_MS old).
+const GEMINI_AGY_FIRST_MS = 5 * 60_000;
+
+/** Whether `name` is an executable on PATH, without starting it. */
+function onPath(name: string): boolean {
+  for (const dir of (process.env.PATH ?? "").split(":")) {
+    if (!dir) continue;
+    try {
+      if (statSync(join(dir, name)).isFile()) return true;
+    } catch {
+      // not here
+    }
+  }
+  return false;
+}
+
+/**
+ * agy first: `agy usage --json` reads and renews its own sign-in, so the numbers
+ * don't depend on reading agy's token. It takes about 2 s, against well under a
+ * second for the other providers, so a run never waits for it while it has
+ * something else to show: a recent agy reading is shown as is, and agy is
+ * asked again behind the run. Without one, the direct read fills in for this run
+ * (about as fast as the Claude read), and agy is still asked behind it. Only
+ * when the direct read fails too does the run fall back to an older reading, or
+ * wait for agy when there is none or it is too old to stand in.
+ */
 async function getGemini(): Promise<GeminiUsage> {
-  // Direct first: as fast as the Claude read. The reading is kept, so a later
-  // run that has to fall back to agy still has a recent one to show at once.
+  const cached = readGeminiCache();
+  const age = cached ? Date.now() - cached.capturedAt! : Infinity;
+  if (cached?.ok && cached.via === "agy" && age < GEMINI_AGY_FIRST_MS) {
+    if (age >= GEMINI_FRESH_MS) refreshGeminiBehind();
+    return { ...cached, live: false };
+  }
   const direct = await getGeminiDirect();
   if (direct) {
+    // Ask agy behind the run, unless it just said it can't answer (signed out,
+    // no windows): then not again until that answer is GEMINI_AGY_FIRST_MS old.
+    const agyRefused = cached && !cached.ok && age < GEMINI_AGY_FIRST_MS;
+    if (!agyRefused && onPath("agy")) refreshGeminiBehind();
+    // Kept so that a later run that has to fall back has a recent reading to show at once.
     writeGeminiCache(direct);
     return { ...direct, live: true };
   }
-  const cached = readGeminiCache();
-  const age = cached ? Date.now() - cached.capturedAt! : Infinity;
   if (!cached || age >= GEMINI_STALE_MS) return { ...(await refreshGemini()), live: true };
   if (age >= GEMINI_FRESH_MS) refreshGeminiBehind();
   return { ...cached, live: false };
@@ -1013,7 +1247,29 @@ function renderCodex(style: Style, u: CodexUsage): string[] {
   if (u.weekly) lines.push(windowRow(style, "weekly", u.weekly));
   if (!u.fiveHour && !u.weekly)
     lines.push(`  ${style.dim("no windows reported — run codex once")}`);
+  const resets = resetCreditRow(style, u.resetCredits);
+  if (resets) lines.push(resets);
   return lines;
+}
+
+/**
+ * "reset  1 available · expires in 9d 6h · Dec 25": the free full resets Codex
+ * holds for this account, by the one that expires first. Nothing when there are none.
+ */
+function resetCreditRow(style: Style, r: CodexResetCredits | undefined, now = Date.now()): string | undefined {
+  if (!r || r.availableCount <= 0) return undefined;
+  const expiries = r.credits
+    .filter((c) => c.status === "available" && c.expiresAt)
+    .map((c) => Date.parse(c.expiresAt!))
+    .filter((t) => Number.isFinite(t) && t > now)
+    .sort((a, b) => a - b);
+  const notes = [`${r.availableCount} available`];
+  if (expiries.length) {
+    const first = expiries[0]!;
+    const day = new Date(first).toLocaleDateString([], { month: "short", day: "numeric" });
+    notes.push(`${r.availableCount > 1 ? "first expires" : "expires"} ${humanDelta(first - now)} · ${day}`);
+  }
+  return `  ${style.gray("reset".padEnd(LABEL_W))} ${style.green(notes[0]!)}${notes[1] ? `  ${style.dim(notes[1])}` : ""}`;
 }
 
 /**
@@ -1057,7 +1313,9 @@ usage: ccmeter [--claude] [--codex] [--gemini] [--json | --check [--at N]]
   -h, --help   show this help
   -V, --version  print the version
 
-Claude numbers are a live read of the OAuth usage endpoint. When
+Claude numbers are a live read from Claude Code's own get_usage (\`claude -p\`,
+no prompt sent), or the OAuth usage endpoint read directly when that answers
+first or the CLI can't (CCMETER_CLAUDE_CLI=0 turns the CLI read off). When
 ANTHROPIC_BASE_URL routes Claude Code through a gateway, they come from
 the rate-limit headers on a one-token probe sent through that gateway
 (CCMETER_PROBE_MODEL picks the model).
@@ -1069,15 +1327,17 @@ Codex numbers are a live read of account/rateLimits/read, from the running
 app-server daemon's socket when there is one, else from a short-lived
 \`codex app-server\`. If that fails, they are the latest snapshot
 from ~/.codex rollout logs (as fresh as your last Codex turn).
-Gemini numbers are a live read of the quota endpoint the Antigravity CLI
-(agy) uses, with agy's token from the Keychain or token file. When that token
-is missing or about to expire, or the call is refused, they come from
-\`agy usage --json\` itself (no quota spent; \`agy -p /usage\` when that gives neither
-quota nor a known error, as an agy without the subcommand would), which takes a
-second or more: the last
-reading shows at once ("read 2m ago") and a background refresh fetches the
-next, also renewing agy's token. A run waits only when there is no reading or it is
-over 30 minutes old. The section is left out where agy isn't installed. If agy
+Codex's free rate-limit resets, when OpenAI has granted any, show as a "reset"
+row (how many, when the first expires); ccmeter never redeems one.
+Gemini numbers come from \`agy usage --json\` (no quota spent; \`agy -p /usage\`
+when that gives neither quota nor a known error, as an agy without the
+subcommand would), which takes about 2 s: an agy reading under 5 minutes old
+shows at once ("read 2m ago") and a background run fetches the next, also
+renewing agy's token. Without one, the run reads the quota endpoint agy uses,
+with agy's token from the Keychain or token file, and asks agy behind it. When
+that token is missing or about to expire, or the call is refused, the last
+reading shows, and a run waits only when there is none or it is over 30
+minutes old. The section is left out where agy isn't installed. If agy
 can't read its login, it says "Please sign in" (1.5.24), or starts a sign-in that
 ccmeter stops before it opens a browser; either way Gemini shows as unreadable. A Google Cloud sign-in
 reports no 5h/weekly windows: sign agy in with the Google AI plan account.`;
@@ -1119,10 +1379,14 @@ async function main() {
   // An unpicked provider isn't read at all, so its server isn't waited on.
   const picked = (["claude", "codex", "gemini"] as const).filter((p) => values[p]);
   const want = (p: (typeof picked)[number]) => picked.length === 0 || picked.includes(p);
+  const codexRead = want("codex") ? getCodexUsage() : null;
+  const geminiRead = want("gemini") ? getGemini() : null;
+  // Claude's CLI answer is used only if it is in before the rest of the run is done (getClaudeLogin).
+  const others = Promise.allSettled([codexRead, geminiRead]);
   const [claude, codex, gemini0] = await Promise.all([
-    want("claude") ? getClaudeUsage(values.direct) : null,
-    want("codex") ? getCodexUsage() : null,
-    want("gemini") ? getGemini() : null,
+    want("claude") ? getClaudeUsage(values.direct, others) : null,
+    codexRead,
+    geminiRead,
   ]);
   // Asked for by name, a missing agy is an answer, not a section to leave out.
   const gemini: GeminiUsage | null =

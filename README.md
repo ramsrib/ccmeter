@@ -97,10 +97,26 @@ ccmeter --direct     # your claude.ai login, even inside a gateway-routed sessio
 ccmeter --no-color
 ```
 
-- **Claude** — a live, authoritative read of the undocumented OAuth usage
-  endpoint (`GET api.anthropic.com/api/oauth/usage`) using the Claude Code token
-  from the macOS Keychain (falling back to `~/.claude/.credentials.json`). Shows
-  the 5h and weekly utilization plus extra-usage credit spend when enabled.
+- **Claude** — live, from Claude Code itself: ccmeter runs `claude -p` in
+  stream-json mode and sends two control requests and no prompt, `initialize`
+  (which sign-in the CLI is using) and `get_usage` (the usage endpoint's numbers,
+  read with that sign-in). Hooks, MCP servers and session saving are off, and it
+  runs in an empty folder, so nothing is sent to a model. Claude Code reads and
+  refreshes its own login, so this needs no access to the Keychain. Shows the 5h
+  and weekly utilization, per-model caps such as Fable, and extra-usage credit
+  spend when enabled. Signed out in the CLI reads "not logged in".
+
+  Alongside it ccmeter reads the endpoint directly
+  (`GET api.anthropic.com/api/oauth/usage`) with the Claude Code token from the
+  macOS Keychain (falling back to `~/.claude/.credentials.json`), and uses the
+  CLI's answer only if it arrives before the rest of the run is done. Asking the
+  CLI (0.3 to 0.5 s) therefore never makes a run slower: in a full run it answers
+  while Codex is still being read, and with `--claude` alone the direct read
+  usually wins. When the direct read can't answer (no readable token, a locked
+  Keychain, a refused call), the run waits for the CLI. `--json` says which one
+  answered (`"via": "cli"` or `"api"`). `get_usage` is marked experimental by
+  Anthropic; a `claude` without it, or none at all, leaves the direct read.
+  `CCMETER_CLAUDE_CLI=0` turns the CLI read off.
 - **Claude behind a gateway** — when `ANTHROPIC_BASE_URL` points Claude Code at
   a proxy, the Keychain login may not be the account that proxy spends, so
   ccmeter meters the route instead. It reads the same variables Claude Code does
@@ -138,31 +154,41 @@ ccmeter --no-color
   it falls back to the most recent rate-limit snapshot Codex wrote to its rollout
   logs (`~/.codex/sessions/**/*.jsonl` and `*.jsonl.zst`), which is only as fresh
   as the last Codex turn on this machine, and says so (`· snapshot 4m ago`).
-- **Gemini** — live: ccmeter reads the Antigravity CLI's (`agy`) OAuth token from the
-  macOS Keychain, falling back to
-  `~/.gemini/antigravity-cli/antigravity-oauth-token`. With
-  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, it reads only the file. It asks the
-  endpoint `agy` itself reads quota from
-  (`POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`). That
-  endpoint serves a consumer login's quota only to a User-Agent starting
-  `antigravity/cli`, so ccmeter sends one that also names itself. Models in a group share
-  a 5h and a weekly window; the Gemini group always shows, and the Claude/GPT group
-  Antigravity also serves shows once it has been used. When the direct read can't be used
-  (no token, one about to expire, a refused call), it falls back to
-  `agy usage --json` (agy 1.5.22+). When agy answers that with neither the quota JSON nor
-  one of its own errors, as an agy without the subcommand would, ccmeter runs
-  `agy --output-format json -p /usage` instead; both share one 20-second limit. Neither
-  spends an agent turn or quota, but agy takes a second or more to start, so that path
-  shows the last reading at once (`· read 2m ago`) and refreshes it in the background
-  (`~/.local/state/ccmeter/gemini.json`), which also renews agy's token, and waits for
-  `agy` only with no reading or one over 30 minutes old. Unable to read its login (logged
-  out, or the Keychain locked to it), agy 1.5.24 says "Please sign in" and exits; older
-  agy, and possibly agy outside ssh, starts a Google sign-in that opens a browser tab
-  and waits. ccmeter puts a stub `open` first on agy's `PATH` that catches that sign-in
+
+  The plan shows by the name Codex's own `/status` gives it (Pro 200, Business
+  Premium, …). When OpenAI has granted free rate-limit resets, a `reset` row says
+  how many are available and when the first expires (`reset  1 available  expires
+  in 9d 14h · Dec 25`), and `--json` carries them as `reset_credits`. ccmeter only
+  shows them: redeeming one (`account/rateLimitResetCredit/consume`) is left to
+  Codex. The rollout snapshot doesn't record them.
+- **Gemini** — from the Antigravity CLI first: `agy usage --json` (agy 1.5.22+)
+  reads quota with agy's own sign-in, which it also renews, and spends no agent
+  turn or quota. It takes about 2 s, against well under a second for the other
+  providers, so a run never waits for it while it has something else to show. An
+  agy reading under 5 minutes old (kept in `~/.local/state/ccmeter/gemini.json`)
+  is shown as is (`· read 2m ago`), and agy is asked again in the background once
+  it is a minute old. Without one, ccmeter reads directly for this run and still
+  asks agy in the background: it takes agy's OAuth token from the macOS Keychain
+  (falling back to `~/.gemini/antigravity-cli/antigravity-oauth-token`; with
+  `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, only the file) and asks the endpoint
+  `agy` itself reads quota from
+  (`POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`),
+  which serves a consumer login's quota only to a User-Agent starting
+  `antigravity/cli`, so ccmeter sends one that also names itself. When that can't
+  be used either (no token, one about to expire, a refused call), the run shows
+  the last reading of any age up to 30 minutes, or waits for agy. Models in a group
+  share a 5h and a weekly window; the Gemini group always shows, and the Claude/GPT
+  group Antigravity also serves shows once it has been used. When agy answers
+  `usage --json` with neither the quota JSON nor one of its own errors, as an agy
+  without the subcommand would, ccmeter runs `agy --output-format json -p /usage`
+  instead; both share one 20-second limit. Unable to read its login (logged out, or
+  the Keychain locked to it), agy 1.5.24 says "Please sign in" and exits; older agy,
+  and possibly agy outside ssh, starts a Google sign-in that opens a browser tab and
+  waits. ccmeter puts a stub `open` first on agy's `PATH` that catches that sign-in
   URL and stops `agy`. Either way it reports Gemini as not logged in, and `--check`
-  counts it as unreadable. A Google Cloud (Workspace) sign-in reports per-model fractions
-  with no 5h or weekly window, so ccmeter says to sign `agy` in with the Google AI plan
-  account instead. The section is left out where `agy` isn't installed.
+  counts it as unreadable. A Google Cloud (Workspace) sign-in reports per-model
+  fractions with no 5h or weekly window, so ccmeter says to sign `agy` in with the
+  Google AI plan account instead. The section is left out where `agy` isn't installed.
 
 Every run appends its readings to `~/.local/state/ccmeter/history.jsonl`
 (`$XDG_STATE_HOME` is honoured; `CCMETER_HISTORY` moves the file,
@@ -313,8 +339,9 @@ setup.sh           symlinks the shims into $BIN_DIR (default ~/.local/bin)
 
 ## Caveats
 
-Both tools read undocumented surfaces — an unversioned OAuth endpoint, and
-on-disk transcript/rollout formats. Anthropic and OpenAI can change either
+Both tools read undocumented surfaces — an unversioned OAuth endpoint, the
+CLIs' experimental control requests (Claude Code's `get_usage`, Codex's
+app-server), and on-disk transcript/rollout formats. Anthropic and OpenAI can change either
 without notice, and a change will show up here as wrong numbers or a clean
 failure, not a deprecation warning. Treat the output as a good estimate, not a
 billing record.

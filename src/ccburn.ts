@@ -763,11 +763,11 @@ function render(style: Style, r: Report, by: string, timeline: boolean): string[
   const accts = r.accounts ?? [];
   const weekly =
     accts.length > 1
-      ? `${accts.map((a) => `${codexPlanLabel(a.plan)} ${a.id.slice(0, 8)} weekly ${a.range ? pctRange(a.range) : "?"}`).join(", ")}, ${pts(r.total.points)} attributed`
+      ? `${accts.map((a) => `${codexPlanLabel(a.plan) ?? "?"} ${a.id.slice(0, 8)} weekly ${a.range ? pctRange(a.range) : "?"}`).join(", ")}, ${pts(r.total.points)} attributed`
       : r.range
         ? `weekly ${pctRange(r.range)}, ${pts(r.total.points)} attributed`
         : "no weekly readings in this window";
-  const title = codex ? (accts.length === 1 ? `Codex (${codexPlanLabel(accts[0]!.plan)} · ${accts[0]!.id.slice(0, 8)})` : "Codex") : gemini ? "Gemini" : "Claude";
+  const title = codex ? (accts.length === 1 ? `Codex (${codexPlanLabel(accts[0]!.plan) ?? "?"} · ${accts[0]!.id.slice(0, 8)})` : "Codex") : gemini ? "Gemini" : "Claude";
   const headline = codex
     ? `${weekly} · ${usd(r.total.usd!)} at API rates`
     : gemini
