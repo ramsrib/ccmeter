@@ -67,19 +67,39 @@ while read -r line; do
 done
 `;
 
+/** A `codex app-server` that answers initialize and account/rateLimits/read, after `delay` seconds. */
+const codexStub = (result: object, delay = 0) => `#!/bin/sh
+[ "$1" = app-server ] || exit 2
+sleep ${delay}
+while read -r line; do
+  case "$line" in
+    *'"id":1'*) printf '%s\\n' '{"id":1,"result":{}}' ;;
+    *'"id":2'*) printf '%s\\n' '${JSON.stringify({ id: 2, result })}' ;;
+  esac
+done
+`;
+
+const codexLimits = (extra: object = {}, plan = "pro") => {
+  const limits = { limitId: "codex", primary: { usedPercent: 98, windowDurationMins: 10080, resetsAt: Math.floor(Date.parse(reset) / 1000) }, secondary: null, planType: plan };
+  return { rateLimits: limits, rateLimitsByLimitId: { codex: limits }, ...extra };
+};
+
 const signedIn = { tokenSource: "claude.ai", apiProvider: "firstParty", subscriptionType: "max" };
 const usageReply = (payload: object) => ({ subscription_type: "max", rate_limits_available: true, rate_limits: payload });
 
-/** The direct Claude read's server: the usage payload, after `delayMs`. */
-function usageServer(payload: object, delayMs = 0) {
-  return Bun.serve({
+/** The direct Claude read's server: the usage payload (or `status`), after `delayMs`; counts its calls. */
+function usageServer(payload: object, delayMs = 0, status = 200) {
+  const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch: async () => {
+      server.calls++;
       await Bun.sleep(delayMs);
-      return Response.json(payload);
+      return status === 200 ? Response.json(payload) : new Response("no", { status });
     },
-  });
+  }) as ReturnType<typeof Bun.serve> & { calls: number };
+  server.calls = 0;
+  return server;
 }
 
 const login = JSON.stringify({ claudeAiOauth: { accessToken: "fixture", subscriptionType: "max" } });
@@ -96,60 +116,77 @@ test("Claude is read through Claude Code's get_usage, in either payload shape", 
       expect(json.claude.weekly).toEqual({ pct: 30, resets_at: reset });
       expect(json.claude.scoped).toEqual([{ label: "Fable", group: "weekly", window: { pct: 20, resets_at: reset } }]);
     }
-  }));
+  }), 30_000);
 
-test("Claude: signed out in the CLI says so; no claude at all leaves the direct read", () =>
+test("Claude: the CLI's \"signed out\" stands; a CLI that can't answer leaves the direct read", () =>
   withHome(async ({ put, run, home }) => {
-    await put("claude", claudeStub({ tokenSource: "none", apiProvider: "firstParty" }, { rate_limits_available: false }), 0o755);
-    expect((await run(["--claude", "--check"])).stdout).toBe("unreadable: claude");
-    expect(JSON.parse((await run(["--claude", "--json"])).stdout).claude.error).toBe("not logged in — run: claude login");
-    // No windows and not signed out (an API key, say): not the CLI's to answer, so the direct read stands.
-    await put("claude", claudeStub({ tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY" }, { rate_limits_available: false }), 0o755);
     await put(".claude/.credentials.json", login);
-    const server = usageServer(LIMITS_PAYLOAD);
+    await put("codex", codexStub(codexLimits(), 1), 0o755);
+    const signedOutCli = claudeStub({ tokenSource: "none", apiProvider: "firstParty" }, { rate_limits_available: false });
+    // Claude alone: the direct read goes first, and fails here, so the CLI is asked and its answer stands.
+    const broken = usageServer({}, 0, 500);
     try {
-      const env = { CCMETER_CLAUDE_USAGE_URL: server.url.href };
-      expect(JSON.parse((await run(["--claude", "--json"], env)).stdout).claude.via).toBe("api");
-      await rm(join(home, "claude"));
-      expect(JSON.parse((await run(["--claude", "--json"], env)).stdout).claude.via).toBe("api");
-      // A claude too old for get_usage answers it with an error: the direct read again.
-      await put("claude", claudeStub(signedIn, null), 0o755);
-      expect(JSON.parse((await run(["--claude", "--json"], env)).stdout).claude.via).toBe("api");
+      await put("claude", signedOutCli, 0o755);
+      const env = { CCMETER_CLAUDE_USAGE_URL: broken.url.href };
+      expect(JSON.parse((await run(["--claude", "--json"], env)).stdout).claude).toEqual({ ok: false, error: "not logged in — run: claude login", via: "cli" });
+      expect((await run(["--claude", "--check"], env)).stdout).toBe("unreadable: claude");
     } finally {
-      server.stop(true);
+      broken.stop(true);
     }
-  }));
-
-test("Claude: the CLI never makes a run slower, and answers alone when the direct read can't", () =>
-  withHome(async ({ put, run }) => {
-    await put(".claude/.credentials.json", login);
-    // A CLI that takes 3 s against a direct read that answers at once: the run doesn't wait for it.
-    await put("claude", claudeStub(signedIn, usageReply(LIMITS_PAYLOAD), 3), 0o755);
-    const fast = usageServer(LIMITS_PAYLOAD);
+    // With Codex read too, the CLI goes first: "signed out" is the answer, and the endpoint is never called.
+    const working = usageServer(LIMITS_PAYLOAD);
     try {
-      const { stdout, ms } = await run(["--claude", "--json"], { CCMETER_CLAUDE_USAGE_URL: fast.url.href });
+      const env = { CCMETER_CLAUDE_USAGE_URL: working.url.href };
+      expect(JSON.parse((await run(["--claude", "--codex", "--json"], env)).stdout).claude.error).toBe("not logged in — run: claude login");
+      expect(working.calls).toBe(0);
+      // No windows and not signed out (an API key, Bedrock): not the CLI's to answer, so the direct read stands.
+      for (const account of [{ tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY" }, { tokenSource: "none", apiProvider: "bedrock" }]) {
+        await put("claude", claudeStub(account, { rate_limits_available: false }), 0o755);
+        expect(JSON.parse((await run(["--claude", "--codex", "--json"], env)).stdout).claude.via).toBe("api");
+      }
+      // A claude too old for get_usage answers it with an error, and none at all can't answer: the direct read again.
+      await put("claude", claudeStub(signedIn, null), 0o755);
+      expect(JSON.parse((await run(["--claude", "--codex", "--json"], env)).stdout).claude.via).toBe("api");
+      await rm(join(home, "claude"));
+      expect(JSON.parse((await run(["--claude", "--codex", "--json"], env)).stdout).claude.via).toBe("api");
+    } finally {
+      working.stop(true);
+    }
+  }), 30_000);
+
+test("Claude: one call to the endpoint when one will do, and never a slower run", () =>
+  withHome(async ({ put, run, home }) => {
+    await put(".claude/.credentials.json", login);
+    const calls = async () => (await readFile(join(home, "claude.calls"), "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
+    // Claude alone, direct read working: the CLI (slower than it) isn't started at all.
+    await put("claude", claudeStub(signedIn, usageReply(LIMITS_PAYLOAD)), 0o755);
+    const server = usageServer(LIMITS_PAYLOAD);
+    const env = { CCMETER_CLAUDE_USAGE_URL: server.url.href };
+    try {
+      expect(JSON.parse((await run(["--claude", "--json"], env)).stdout).claude.via).toBe("api");
+      expect([server.calls, await calls()]).toEqual([1, 0]);
+      // Codex takes 1 s: the CLI answers inside that, and the endpoint isn't called directly.
+      await put("codex", codexStub(codexLimits(), 1), 0o755);
+      expect(JSON.parse((await run(["--claude", "--codex", "--json"], env)).stdout).claude.via).toBe("cli");
+      expect([server.calls, await calls()]).toEqual([1, 1]);
+      // A CLI slower than the rest of the run: the direct read answers once Codex is done, not the CLI later.
+      await put("claude", claudeStub(signedIn, usageReply(LIMITS_PAYLOAD), 3), 0o755);
+      await put("codex", codexStub(codexLimits()), 0o755);
+      const { stdout, ms } = await run(["--claude", "--codex", "--json"], env);
       expect(JSON.parse(stdout).claude.via).toBe("api");
       expect(ms).toBeLessThan(2500);
     } finally {
-      fast.stop(true);
-    }
-    // A CLI that answers before the direct read does: its answer is the one shown.
-    await put("claude", claudeStub(signedIn, usageReply(LIMITS_PAYLOAD)), 0o755);
-    const slow = usageServer(LIMITS_PAYLOAD, 1500);
-    try {
-      expect(JSON.parse((await run(["--claude", "--json"], { CCMETER_CLAUDE_USAGE_URL: slow.url.href })).stdout).claude.via).toBe("cli");
-    } finally {
-      slow.stop(true);
+      server.stop(true);
     }
     // The direct read refused (a 429, a locked Keychain): the run waits for the CLI.
-    const refused = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 429 }) });
+    const refused = usageServer({}, 0, 429);
     try {
       await put("claude", claudeStub(signedIn, usageReply(LIMITS_PAYLOAD), 1), 0o755);
       expect(JSON.parse((await run(["--claude", "--json"], { CCMETER_CLAUDE_USAGE_URL: refused.url.href })).stdout).claude.via).toBe("cli");
     } finally {
       refused.stop(true);
     }
-  }));
+  }), 30_000);
 
 test("Claude --direct asks the CLI without the ANTHROPIC_* route", () =>
   withHome(async ({ put, run, home }) => {
@@ -158,37 +195,24 @@ test("Claude --direct asks the CLI without the ANTHROPIC_* route", () =>
     expect(json.claude.via).toBe("cli");
     const [call] = (await readFile(join(home, "claude.calls"), "utf8")).trim().split("\n");
     expect(call!.startsWith("|-p --input-format stream-json")).toBe(true);
-  }));
+  }), 30_000);
 
-/** A `codex app-server` that answers initialize and account/rateLimits/read. */
-const codexStub = (result: object) => `#!/bin/sh
-[ "$1" = app-server ] || exit 2
-while read -r line; do
-  case "$line" in
-    *'"id":1'*) printf '%s\\n' '{"id":1,"result":{}}' ;;
-    *'"id":2'*) printf '%s\\n' '${JSON.stringify({ id: 2, result })}' ;;
-  esac
-done
-`;
 
 test("Codex shows its free resets and the plan names Codex itself uses", () =>
   withHome(async ({ put, run }) => {
     const grantedAt = Math.floor(Date.now() / 1000) - 86400;
-    const expiresAt = grantedAt + 30 * 86400;
-    const limits = { limitId: "codex", primary: { usedPercent: 98, windowDurationMins: 10080, resetsAt: Math.floor(Date.parse(reset) / 1000) }, secondary: null, planType: "self_serve_business_prolite" };
-    await put("codex", codexStub({
-      rateLimits: limits,
-      rateLimitsByLimitId: { codex: limits },
+    const expiresAt = grantedAt + 30 * 86400 - 1800; // mid-hour: "28d 23h" whatever the clock's seconds
+    await put("codex", codexStub(codexLimits({
       rateLimitResetCredits: { availableCount: 1, credits: [
         { id: "RateLimitResetCredit_x", resetType: "codexRateLimits", status: "available", grantedAt, expiresAt, title: "Full reset", description: "…" },
       ] },
-    }), 0o755);
+    }, "self_serve_business_prolite")), 0o755);
     const json = JSON.parse((await run(["--codex", "--json"])).stdout);
     keys(json.codex, "ok live plan captured_at_ms weekly reset_credits");
     keys(json.codex.reset_credits, "available_count credits");
     expect(json.codex.reset_credits.available_count).toBe(1);
     expect(json.codex.reset_credits.credits).toEqual([{
-      title: "Full reset", status: "available", reset_type: "codexRateLimits",
+      title: "Full reset", status: "available", reset_type: "codex_rate_limits",
       granted_at: new Date(grantedAt * 1000).toISOString(), expires_at: new Date(expiresAt * 1000).toISOString(),
     }]);
     const text = (await run(["--codex", "--no-color"])).stdout;
@@ -196,11 +220,12 @@ test("Codex shows its free resets and the plan names Codex itself uses", () =>
     expect(text).toMatch(/reset {5}1 available {2}expires in 28d 23h · /);
 
     // No credits: no row, no key.
-    await put("codex", codexStub({ rateLimits: { ...limits, planType: "self_serve_business_newthing" }, rateLimitResetCredits: { availableCount: 0, credits: [] } }), 0o755);
+    await put("codex", codexStub(codexLimits({ rateLimitResetCredits: { availableCount: 0, credits: [] } }, "self_serve_business_newthing")), 0o755);
     const none = (await run(["--codex", "--no-color"])).stdout;
     expect(none).toContain("Codex Business Newthing");
     expect(none).not.toContain("reset ");
-  }));
+    keys(JSON.parse((await run(["--codex", "--json"])).stdout).codex, "ok live plan captured_at_ms weekly");
+  }), 30_000);
 
 test("Gemini: a recent agy reading comes first; without one the direct read fills in and agy is asked behind it", () =>
   withHome(async ({ put, run, home }) => {
@@ -238,4 +263,21 @@ test("Gemini: a recent agy reading comes first; without one the direct read fill
     } finally {
       server.stop(true);
     }
-  }));
+  }), 30_000);
+
+test("Gemini: an agy that can't answer is left alone for a while, not asked on every other run", () =>
+  withHome(async ({ put, run, home }) => {
+    await put("agy", `#!/bin/sh\necho x >> "$HOME/agy.calls"\necho "Error: Please sign in to view account usage." >&2\nexit 1\n`, 0o755);
+    await put(".gemini/antigravity-cli/antigravity-oauth-token", JSON.stringify({ token: { access_token: "fixture" } }));
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ groups: [
+      { name: "Gemini Models", buckets: [{ window: "weekly", remainingFraction: 0.8, resetTime: reset }] }] }) });
+    try {
+      for (let i = 0; i < 4; i++) {
+        expect(JSON.parse((await run(["--gemini", "--json"], { CCMETER_GEMINI_QUOTA_URL: server.url.href })).stdout).gemini.via).toBe("api");
+        await Bun.sleep(700); // each run's background agy finishes before the next run
+      }
+      expect((await readFile(join(home, "agy.calls"), "utf8")).trim().split("\n")).toEqual(["x"]);
+    } finally {
+      server.stop(true);
+    }
+  }), 30_000);

@@ -83,7 +83,8 @@ interface ClaudeUsage {
   plan?: string;
   // Present when the numbers came from ANTHROPIC_* rather than the Keychain login.
   route?: { baseUrl: string; auth: string };
-  // For the claude.ai login: Claude Code's own get_usage, or the direct read.
+  // For the claude.ai login, which read answered: Claude Code's own (numbers or
+  // "signed out"), or the direct read's numbers.
   via?: "cli" | "api";
   fiveHour?: UsageWindow;
   weekly?: UsageWindow;
@@ -140,7 +141,7 @@ interface GeminiUsage {
  * it's whatever the env names, which is the account an agent in a gateway-routed
  * session is spending, not necessarily the one `claude login` holds.
  */
-async function getClaudeUsage(direct: boolean, others: Promise<unknown> = Promise.resolve()): Promise<ClaudeUsage> {
+async function getClaudeUsage(direct: boolean, others: Promise<unknown> | null = null): Promise<ClaudeUsage> {
   const route = direct ? null : claudeRouteFromEnv();
   if (route && "error" in route) return { ok: false, error: route.error };
 
@@ -177,31 +178,58 @@ async function getClaudeUsage(direct: boolean, others: Promise<unknown> = Promis
 }
 
 const NOT_LOGGED_IN = "not logged in — run: claude login";
+const CLAUDE_DIRECT_TIMEOUT_MS = 10_000;
 
 /**
  * The claude.ai login's usage, asked of Claude Code first (getClaudeCli), which
- * reads and refreshes its own sign-in, so nothing here depends on reading the
- * Keychain. The direct read (the login's token from the Keychain or
- * ~/.claude, then the usage endpoint) runs alongside it, and the CLI's answer
- * is waited for only as long as the run is waiting anyway: until the direct
- * read and the other providers are done. A CLI answer that arrives later is
- * dropped for the direct one, so asking the CLI never makes a run slower. When
- * the direct read fails (no token it can read, a locked Keychain), the CLI's
- * answer is the only one, and the run waits for it.
+ * reads and refreshes its own sign-in, so the numbers don't depend on reading
+ * the Keychain. The CLI's `get_usage` calls the same rate-limited endpoint as
+ * the direct read (the login's token from the Keychain or ~/.claude, then the
+ * endpoint), so the two are not both sent when one will do, and the CLI is
+ * never waited on longer than the run waits anyway:
+ *
+ * - With other providers being read, the CLI is asked first and given until
+ *   they are done. Only if it hasn't answered with numbers by then does the
+ *   direct read go out, racing whatever the CLI still sends.
+ * - Claude alone: the CLI (0.3 to 0.5 s) can't beat the direct read (~0.2 s),
+ *   so the direct read goes first and the CLI is asked only when it fails.
+ *
+ * The CLI's "signed out" is its answer, not a reason to read the Keychain: a
+ * token found there could only be another sign-in than the one sessions use.
+ *
+ * When the direct read fails (no readable token, a locked Keychain, a 429),
+ * the CLI is all there is, and the run waits for it.
  */
-async function getClaudeLogin(direct: boolean, others: Promise<unknown>): Promise<ClaudeUsage> {
-  const cli = getClaudeCli(direct);
-  const read = await (async (): Promise<ClaudeUsage> => {
+async function getClaudeLogin(direct: boolean, others: Promise<unknown> | null): Promise<ClaudeUsage> {
+  let cli: ReturnType<typeof getClaudeCli> | undefined;
+  try {
+    if (others) {
+      cli = getClaudeCli(direct);
+      const early = await Promise.race([cli.answer, others.then(() => undefined)]);
+      if (early) return early;
+    }
+    const read = readClaudeDirect();
+    // A CLI still on its way can still answer first; one that can't answer (null) waits for the direct read.
+    const cliFirst = cli ? cli.answer.then((a) => a ?? read) : read;
+    const first = await Promise.race([cliFirst, read]);
+    if (first.ok || first.via === "cli") return first;
+    cli ??= getClaudeCli(direct);
+    return (await cli.answer) ?? first;
+  } finally {
+    cli?.stop();
+  }
+}
+
+/** The direct read of the login's usage; never throws. */
+async function readClaudeDirect(): Promise<ClaudeUsage> {
+  try {
     const creds = await loadClaudeCreds();
     if (!creds) return { ok: false, error: NOT_LOGGED_IN };
-    return getOAuthUsage(creds.token, creds.subscriptionType);
-  })();
-  // Promise.race takes the first settled entry in order, so a CLI answer already in beats `others`.
-  const asked = read.ok ? await Promise.race([cli.answer, others.then(() => null)]) : await cli.answer;
-  cli.stop();
-  if (asked?.ok) return { ...asked, via: "cli" };
-  if (read.ok) return { ...read, via: "api" };
-  return asked ?? read;
+    const u = await getOAuthUsage(creds.token, creds.subscriptionType);
+    return u.ok ? { ...u, via: "api" } : u;
+  } catch (e) {
+    return { ok: false, error: `request failed: ${(e as Error).message}` };
+  }
 }
 
 async function getOAuthUsage(
@@ -213,6 +241,7 @@ async function getOAuthUsage(
   let res: Response;
   try {
     res = await fetch(CLAUDE_USAGE_URL, {
+      signal: AbortSignal.timeout(CLAUDE_DIRECT_TIMEOUT_MS),
       headers: {
         Authorization: `Bearer ${token}`,
         "anthropic-beta": "oauth-2025-04-20",
@@ -307,6 +336,12 @@ const CLAUDE_CLI_OUTPUT_LIMIT = 4 * 1024 * 1024;
 // What --direct ignores, so the CLI it asks uses the claude.ai login too.
 const CLAUDE_ROUTE_ENV = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
 
+/** `initialize`'s account report for no sign-in at all (an API key, Bedrock or Vertex are something else). */
+function signedOut(account: any): boolean {
+  const firstParty = !account?.apiProvider || account.apiProvider === "firstParty";
+  return firstParty && account?.tokenSource === "none" && !account?.apiKeySource;
+}
+
 /**
  * Ask Claude Code for the login's usage over its control channel: `initialize`
  * (whose `account` says which sign-in it is using) and `get_usage` (the usage
@@ -342,9 +377,9 @@ function getClaudeCli(direct: boolean): { answer: Promise<ClaudeUsage | null>; s
       rmSync(cwd, { recursive: true, force: true });
       if (usage?.rate_limits_available && usage.rate_limits && typeof usage.rate_limits === "object") {
         const u = claudeUsageFromPayload(usage.rate_limits, usage.subscription_type ?? account?.subscriptionType ?? undefined);
-        if (u.fiveHour || u.weekly) return resolve(u);
+        if (u.fiveHour || u.weekly) return resolve({ ...u, via: "cli" });
       }
-      if (accountSeen && account?.tokenSource === "none" && !account?.apiKeySource) return resolve({ ok: false, error: NOT_LOGGED_IN });
+      if (accountSeen && signedOut(account)) return resolve({ ok: false, error: NOT_LOGGED_IN, via: "cli" });
       resolve(null);
     };
     stop = finish;
@@ -358,18 +393,22 @@ function getClaudeCli(direct: boolean): { answer: Promise<ClaudeUsage | null>; s
     child.on("close", finish);
     child.stdin?.on("error", () => {});
     // Claude Code exits on end of input before it answers, so stdin stays open until finish.
-    child.stdin?.write(
+    try {
+      child.stdin?.write(
       JSON.stringify({ type: "control_request", request_id: "ccmeter-initialize", request: { subtype: "initialize" } }) +
         "\n" +
         JSON.stringify({ type: "control_request", request_id: "ccmeter-usage", request: { subtype: "get_usage", skip_behaviors: true } }) +
         "\n",
-    );
+      );
+    } catch {
+      return finish();
+    }
     let buf = "";
-    let seen = 0;
-    child.stdout?.on("data", (chunk: Buffer) => {
-      seen += chunk.length;
-      if (seen > CLAUDE_CLI_OUTPUT_LIMIT) return finish();
-      buf += chunk.toString("utf8");
+    child.stdout?.setEncoding("utf8"); // a character split across two chunks stays whole
+    child.stdout?.on("data", (chunk: string) => {
+      if (settled) return;
+      buf += chunk;
+      if (buf.length > CLAUDE_CLI_OUTPUT_LIMIT) return finish();
       let nl: number;
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl);
@@ -389,8 +428,10 @@ function getClaudeCli(direct: boolean): { answer: Promise<ClaudeUsage | null>; s
           usageSeen = true;
           usage = ok ? r.response : undefined;
         }
-        // Usage with windows needs nothing more; anything else waits for the account report.
+        // Usage with windows needs nothing more, nor does a report of no sign-in at all;
+        // anything else waits for both answers.
         if (usageSeen && (accountSeen || usage?.rate_limits_available)) return finish();
+        if (accountSeen && signedOut(account)) return finish();
       }
     });
   });
@@ -544,14 +585,17 @@ function codexRateLimits(result: any): CodexUsage | null {
  * which ccmeter never calls: a reset can't be given back.
  */
 function codexResetCredits(raw: any): CodexResetCredits | undefined {
-  if (!raw || typeof raw !== "object" || typeof raw.availableCount !== "number") return undefined;
-  const iso = (v: unknown) => (typeof v === "number" && v > 0 ? new Date(v * 1000).toISOString() : undefined);
+  if (!raw || typeof raw !== "object" || typeof raw.availableCount !== "number" || raw.availableCount <= 0) return undefined;
+  const iso = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 && v < 1e11 ? new Date(v * 1000).toISOString() : undefined;
+  // Codex's enum values are camelCase ("codexRateLimits"); ours are snake_case.
+  const snake = (v: string) => v.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase());
   const credits = (Array.isArray(raw.credits) ? raw.credits : [])
     .filter((c: any) => c && typeof c === "object" && typeof c.status === "string")
     .map((c: any) => ({
       ...(typeof c.title === "string" ? { title: c.title } : {}),
-      status: c.status,
-      ...(typeof c.resetType === "string" ? { resetType: c.resetType } : {}),
+      status: snake(c.status),
+      ...(typeof c.resetType === "string" ? { resetType: snake(c.resetType) } : {}),
       ...(iso(c.grantedAt) ? { grantedAt: iso(c.grantedAt) } : {}),
       ...(iso(c.expiresAt) ? { expiresAt: iso(c.expiresAt) } : {}),
     }));
@@ -1074,17 +1118,31 @@ function writeGeminiCache(u: GeminiUsage): void {
     const path = geminiCachePath();
     mkdirSync(dirname(path), { recursive: true });
     const { live: _live, ...keep } = u;
-    writeFileSync(`${path}.tmp`, JSON.stringify(keep));
-    renameSync(`${path}.tmp`, path);
+    const tmp = `${path}.${process.pid}.tmp`; // a background refresh may be writing too
+    writeFileSync(tmp, JSON.stringify(keep));
+    renameSync(tmp, path);
   } catch {
     // a meter that can't cache still meters
   }
 }
 
+/**
+ * When agy last said it can't answer (signed out, no windows): the file's mtime.
+ * Kept apart from the cached reading, which a direct read replaces, so that the
+ * back-off in getGemini outlasts it.
+ */
+const geminiRefusedPath = () => `${geminiCachePath()}.agy-refused`;
+
 /** Read agy now and keep the result (errors too, so a logged-out agy isn't retried every run). */
 async function refreshGemini(): Promise<GeminiUsage> {
   const u = await getGeminiUsage();
   if (u.absent) return u;
+  try {
+    if (u.ok) rmSync(geminiRefusedPath(), { force: true });
+    else writeFileSync(geminiRefusedPath(), "");
+  } catch {
+    // the back-off is an economy, not a guarantee
+  }
   const stamped = { ...u, capturedAt: u.capturedAt ?? Date.now() };
   writeGeminiCache(stamped);
   return stamped;
@@ -1151,10 +1209,17 @@ async function getGemini(): Promise<GeminiUsage> {
   if (direct) {
     // Ask agy behind the run, unless it just said it can't answer (signed out,
     // no windows): then not again until that answer is GEMINI_AGY_FIRST_MS old.
-    const agyRefused = cached && !cached.ok && age < GEMINI_AGY_FIRST_MS;
+    let agyRefused = false;
+    try {
+      agyRefused = Date.now() - statSync(geminiRefusedPath()).mtimeMs < GEMINI_AGY_FIRST_MS;
+    } catch {
+      // never refused
+    }
     if (!agyRefused && onPath("agy")) refreshGeminiBehind();
-    // Kept so that a later run that has to fall back has a recent reading to show at once.
-    writeGeminiCache(direct);
+    // Kept so that a later run that has to fall back has a recent reading to show at once,
+    // unless agy wrote a reading of its own while this one was in flight.
+    const now = readGeminiCache();
+    if (!(now?.ok && now.via === "agy" && now.capturedAt! > (cached?.capturedAt ?? 0))) writeGeminiCache(direct);
     return { ...direct, live: true };
   }
   if (!cached || age >= GEMINI_STALE_MS) return { ...(await refreshGemini()), live: true };
@@ -1381,8 +1446,8 @@ async function main() {
   const want = (p: (typeof picked)[number]) => picked.length === 0 || picked.includes(p);
   const codexRead = want("codex") ? getCodexUsage() : null;
   const geminiRead = want("gemini") ? getGemini() : null;
-  // Claude's CLI answer is used only if it is in before the rest of the run is done (getClaudeLogin).
-  const others = Promise.allSettled([codexRead, geminiRead]);
+  // Claude's CLI is given until the rest of the run is done (getClaudeLogin); none when Claude is read alone.
+  const others = codexRead || geminiRead ? Promise.allSettled([codexRead, geminiRead]) : null;
   const [claude, codex, gemini0] = await Promise.all([
     want("claude") ? getClaudeUsage(values.direct, others) : null,
     codexRead,
