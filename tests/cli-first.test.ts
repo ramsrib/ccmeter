@@ -133,12 +133,11 @@ test("Claude: the CLI's \"signed out\" stands; a CLI that can't answer leaves th
     } finally {
       broken.stop(true);
     }
-    // With Codex read too, the CLI goes first: "signed out" is the answer, and the endpoint is never called.
+    // With Codex read too, the CLI answers first: "signed out" stands over the direct read's numbers.
     const working = usageServer(LIMITS_PAYLOAD);
     try {
       const env = { CCMETER_CLAUDE_USAGE_URL: working.url.href };
       expect(JSON.parse((await run(["--claude", "--codex", "--json"], env)).stdout).claude.error).toBe("not logged in — run: claude login");
-      expect(working.calls).toBe(0);
       // No windows and not signed out (an API key, Bedrock): not the CLI's to answer, so the direct read stands.
       for (const account of [{ tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY" }, { tokenSource: "none", apiProvider: "bedrock" }]) {
         await put("claude", claudeStub(account, { rate_limits_available: false }), 0o755);
@@ -154,29 +153,36 @@ test("Claude: the CLI's \"signed out\" stands; a CLI that can't answer leaves th
     }
   }), 30_000);
 
-test("Claude: one call to the endpoint when one will do, and never a slower run", () =>
+test("Claude: the CLI is taken when it is in before the run would end, and never makes a run slower", () =>
   withHome(async ({ put, run, home }) => {
     await put(".claude/.credentials.json", login);
     const calls = async () => (await readFile(join(home, "claude.calls"), "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
     // Claude alone, direct read working: the CLI (slower than it) isn't started at all.
     await put("claude", claudeStub(signedIn, usageReply(LIMITS_PAYLOAD)), 0o755);
     const server = usageServer(LIMITS_PAYLOAD);
-    const env = { CCMETER_CLAUDE_USAGE_URL: server.url.href };
     try {
+      const env = { CCMETER_CLAUDE_USAGE_URL: server.url.href };
       expect(JSON.parse((await run(["--claude", "--json"], env)).stdout).claude.via).toBe("api");
       expect([server.calls, await calls()]).toEqual([1, 0]);
-      // Codex takes 1 s: the CLI answers inside that, and the endpoint isn't called directly.
+      // Codex takes 1 s: the CLI answers inside that, and its answer is the one shown.
       await put("codex", codexStub(codexLimits(), 1), 0o755);
       expect(JSON.parse((await run(["--claude", "--codex", "--json"], env)).stdout).claude.via).toBe("cli");
-      expect([server.calls, await calls()]).toEqual([1, 1]);
-      // A CLI slower than the rest of the run: the direct read answers once Codex is done, not the CLI later.
-      await put("claude", claudeStub(signedIn, usageReply(LIMITS_PAYLOAD), 3), 0o755);
-      await put("codex", codexStub(codexLimits()), 0o755);
-      const { stdout, ms } = await run(["--claude", "--codex", "--json"], env);
-      expect(JSON.parse(stdout).claude.via).toBe("api");
-      expect(ms).toBeLessThan(2500);
+      expect(await calls()).toBe(1);
     } finally {
       server.stop(true);
+    }
+    // A CLI slower than the rest of the run: the run ends when Codex and the direct read are both
+    // done (~0.8 s here), as it did before the CLI was asked, not when the direct read would end
+    // had it waited for Codex first (~1.6 s), nor when the CLI answers (3 s).
+    await put("claude", claudeStub(signedIn, usageReply(LIMITS_PAYLOAD), 3), 0o755);
+    await put("codex", codexStub(codexLimits(), 0.8), 0o755);
+    const slowDirect = usageServer(LIMITS_PAYLOAD, 800);
+    try {
+      const { stdout, ms } = await run(["--claude", "--codex", "--json"], { CCMETER_CLAUDE_USAGE_URL: slowDirect.url.href });
+      expect(JSON.parse(stdout).claude.via).toBe("api");
+      expect(ms).toBeLessThan(1400);
+    } finally {
+      slowDirect.stop(true);
     }
     // The direct read refused (a 429, a locked Keychain): the run waits for the CLI.
     const refused = usageServer({}, 0, 429);

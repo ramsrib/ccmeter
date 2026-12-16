@@ -183,14 +183,16 @@ const CLAUDE_DIRECT_TIMEOUT_MS = 10_000;
 /**
  * The claude.ai login's usage, asked of Claude Code first (getClaudeCli), which
  * reads and refreshes its own sign-in, so the numbers don't depend on reading
- * the Keychain. The CLI's `get_usage` calls the same rate-limited endpoint as
- * the direct read (the login's token from the Keychain or ~/.claude, then the
- * endpoint), so the two are not both sent when one will do, and the CLI is
- * never waited on longer than the run waits anyway:
+ * the Keychain. The CLI is never waited on longer than the run waits anyway:
  *
- * - With other providers being read, the CLI is asked first and given until
- *   they are done. Only if it hasn't answered with numbers by then does the
- *   direct read go out, racing whatever the CLI still sends.
+ * - With other providers being read, the CLI and the direct read (the login's
+ *   token from the Keychain or ~/.claude, then the usage endpoint) start
+ *   together, and the CLI's answer is taken if it is in before the run would
+ *   end: before the other providers and the direct read are both done.
+ *   Holding the direct read back until then would save it a call but cost up to
+ *   its own time whenever the CLI is slow or can't answer (review of 90f3a14).
+ *   The endpoint rate-limits the direct read (429 after a dozen or two calls in
+ *   a few minutes); the CLI's own calls kept answering through one (2026-12-16).
  * - Claude alone: the CLI (0.3 to 0.5 s) can't beat the direct read (~0.2 s),
  *   so the direct read goes first and the CLI is asked only when it fails.
  *
@@ -203,12 +205,12 @@ const CLAUDE_DIRECT_TIMEOUT_MS = 10_000;
 async function getClaudeLogin(direct: boolean, others: Promise<unknown> | null): Promise<ClaudeUsage> {
   let cli: ReturnType<typeof getClaudeCli> | undefined;
   try {
-    if (others) {
-      cli = getClaudeCli(direct);
+    if (others) cli = getClaudeCli(direct);
+    const read = readClaudeDirect();
+    if (cli && others) {
       const early = await Promise.race([cli.answer, others.then(() => undefined)]);
       if (early) return early;
     }
-    const read = readClaudeDirect();
     // A CLI still on its way can still answer first; one that can't answer (null) waits for the direct read.
     const cliFirst = cli ? cli.answer.then((a) => a ?? read) : read;
     const first = await Promise.race([cliFirst, read]);
@@ -1133,7 +1135,11 @@ function writeGeminiCache(u: GeminiUsage): void {
  */
 const geminiRefusedPath = () => `${geminiCachePath()}.agy-refused`;
 
-/** Read agy now and keep the result (errors too, so a logged-out agy isn't retried every run). */
+/**
+ * Read agy now and keep the result: errors too, so a logged-out agy isn't
+ * retried every run, unless the cache already holds a good reading recent
+ * enough to show (often a direct one, now that agy runs behind those).
+ */
 async function refreshGemini(): Promise<GeminiUsage> {
   const u = await getGeminiUsage();
   if (u.absent) return u;
@@ -1142,6 +1148,10 @@ async function refreshGemini(): Promise<GeminiUsage> {
     else writeFileSync(geminiRefusedPath(), "");
   } catch {
     // the back-off is an economy, not a guarantee
+  }
+  if (!u.ok) {
+    const prev = readGeminiCache();
+    if (prev?.ok && Date.now() - prev.capturedAt! < GEMINI_STALE_MS) return { ...u, capturedAt: Date.now() };
   }
   const stamped = { ...u, capturedAt: u.capturedAt ?? Date.now() };
   writeGeminiCache(stamped);

@@ -108,14 +108,18 @@ ccmeter --no-color
 
   Alongside it ccmeter reads the endpoint directly
   (`GET api.anthropic.com/api/oauth/usage`) with the Claude Code token from the
-  macOS Keychain (falling back to `~/.claude/.credentials.json`), and uses the
-  CLI's answer only if it arrives before the rest of the run is done. Asking the
-  CLI (0.3 to 0.5 s) therefore never makes a run slower: in a full run it answers
-  while Codex is still being read, and with `--claude` alone the direct read
-  usually wins. When the direct read can't answer (no readable token, a locked
-  Keychain, a refused call), the run waits for the CLI. `--json` says which one
-  answered (`"via": "cli"` or `"api"`). `get_usage` is marked experimental by
-  Anthropic; a `claude` without it, or none at all, leaves the direct read.
+  macOS Keychain (falling back to `~/.claude/.credentials.json`), so asking the
+  CLI (0.3 to 0.5 s) never makes a run slower. In a full run both start
+  together, and the CLI's answer is used when it is in before the run would end
+  anyway, which is nearly always, since Codex takes as long. With `--claude`
+  alone the direct read (about 0.2 s) goes first, and the CLI is asked only when
+  it fails. When the direct read can't answer (no readable token, a locked
+  Keychain, the endpoint's 429 after a dozen or two calls in a few minutes), the
+  run waits for the CLI, whose own calls kept answering through such a 429. A CLI
+  that says it is signed out is the answer: ccmeter doesn't read the Keychain
+  behind it. `--json` says which one answered (`"via": "cli"` or `"api"`).
+  `get_usage` is marked experimental by Anthropic; a `claude` without it, an API
+  key or Bedrock login, or no `claude` at all leaves the direct read.
   `CCMETER_CLAUDE_CLI=0` turns the CLI read off.
 - **Claude behind a gateway** — when `ANTHROPIC_BASE_URL` points Claude Code at
   a proxy, the Keychain login may not be the account that proxy spends, so
