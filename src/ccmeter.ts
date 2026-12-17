@@ -1258,7 +1258,7 @@ function windowRow(style: Style, label: string, w: UsageWindow | undefined, extr
   const reset = fmtReset(w.resetsAt);
   if (reset) notes.push(reset);
   if (extraNote) notes.push(extraNote);
-  return `  ${lbl} ${col(pct(w.pct).padStart(4))}  ${bar(w.pct, 10, col, style.gray)}  ${style.dim(notes.join(" · "))}`;
+  return `  ${lbl} ${col(pct(w.pct).padStart(4))}  ${col(bar(w.pct))}  ${style.dim(notes.join(" · "))}`;
 }
 
 /**

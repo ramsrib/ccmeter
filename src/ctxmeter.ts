@@ -240,7 +240,7 @@ function renderRow(style: Style, ctx: Ctx, opts: { showSession: boolean; ageMs?:
   const notes = [`${k(ctx.used!)} / ${k(ctx.limit!)}`];
   if (opts.ageMs !== undefined) notes.push(humanAgo(opts.ageMs));
   if (ctx.inferredLimit) notes.push("limit inferred from usage");
-  return `  ${label} ${col(pct(ctx.pct!).padStart(4))}  ${bar(ctx.pct!, 10, col, style.gray)}  ${style.dim(notes.join(" · "))}`;
+  return `  ${label} ${col(pct(ctx.pct!).padStart(4))}  ${col(bar(ctx.pct!))}  ${style.dim(notes.join(" · "))}`;
 }
 
 async function main() {
