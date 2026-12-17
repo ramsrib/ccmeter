@@ -1258,7 +1258,7 @@ function windowRow(style: Style, label: string, w: UsageWindow | undefined, extr
   const reset = fmtReset(w.resetsAt);
   if (reset) notes.push(reset);
   if (extraNote) notes.push(extraNote);
-  return `  ${lbl} ${col(pct(w.pct).padStart(4))}  ${col(bar(w.pct))}  ${style.dim(notes.join(" · "))}`;
+  return `  ${lbl} ${col(pct(w.pct).padStart(4))}  ${bar(w.pct, 10, col, style.gray)}  ${style.dim(notes.join(" · "))}`;
 }
 
 /**
@@ -1286,7 +1286,7 @@ const isAnthropic = (baseUrl: string) => new URL(baseUrl).host === "api.anthropi
 
 function providerHeader(style: Style, name: string, plan: string | undefined, right: string): string {
   const tag = plan ? ` ${style.cyan(plan)}` : "";
-  const suffix = right ? `  ${style.dim(`· ${right}`)}` : "";
+  const suffix = right ? ` ${style.dim(`· ${right}`)}` : "";
   return `${style.bold(name)}${tag}${suffix}`;
 }
 
@@ -1344,13 +1344,16 @@ function resetCreditRow(style: Style, r: CodexResetCredits | undefined, now = Da
     .map((c) => Date.parse(c.expiresAt!))
     .filter((t) => Number.isFinite(t) && t > now)
     .sort((a, b) => a - b);
-  const notes = [`${r.availableCount} available`];
+  let note = "";
   if (expiries.length) {
     const first = expiries[0]!;
     const day = new Date(first).toLocaleDateString([], { month: "short", day: "numeric" });
-    notes.push(`${r.availableCount > 1 ? "first expires" : "expires"} ${humanDelta(first - now)} · ${day}`);
+    note = `${r.availableCount > 1 ? "first expires" : "expires"} ${humanDelta(first - now)} · ${day}`;
   }
-  return `  ${style.gray("reset".padEnd(LABEL_W))} ${style.green(notes[0]!)}${notes[1] ? `  ${style.dim(notes[1])}` : ""}`;
+  // Same columns as a window row: the count where the percent goes, "available"
+  // in the bar's place, the expiry with the reset times.
+  const count = style.green(String(r.availableCount).padStart(4));
+  return `  ${style.gray("reset".padEnd(LABEL_W))} ${count}  ${style.green("available".padEnd(10))}  ${style.dim(note)}`.trimEnd();
 }
 
 /**
