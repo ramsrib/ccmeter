@@ -56,23 +56,11 @@ export function severityColor(style: Style, pct: number): (s: string) => string 
   }
 }
 
-/**
- * Fixed-width utilization bar, e.g. bar(30) => "━━━───────": a heavy line for
- * the used part on a light track. Line glyphs sit mid-cell; block glyphs
- * (█ ░) fill the whole cell in terminals that draw them themselves (Ghostty,
- * Temple), so the bars of stacked rows merged into one solid block. `fill` and
- * `track` color the two parts.
- */
-export function bar(
-  pct: number,
-  width = 10,
-  fill: (s: string) => string = (s) => s,
-  track: (s: string) => string = (s) => s,
-): string {
+/** Fixed-width utilization bar, e.g. bar(30) => "███░░░░░░░". */
+export function bar(pct: number, width = 10): string {
   const clamped = Math.max(0, Math.min(100, pct));
   const filled = Math.round((clamped / 100) * width);
-  const part = (glyph: string, n: number, color: (s: string) => string) => (n > 0 ? color(glyph.repeat(n)) : "");
-  return part("━", filled, fill) + part("─", width - filled, track);
+  return "█".repeat(filled) + "░".repeat(width - filled);
 }
 
 /** Round a percent to a short label; <1% and near-100% get honest labels. */

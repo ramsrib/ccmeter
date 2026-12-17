@@ -16,23 +16,23 @@ The meters answer *do I have room to start this?*; ccburn answers *what ate it?*
 ```
 $ ccmeter
 Claude max · live
-  5h         13%  ━─────────  resets in 1h 27m · 12:50 PM
-  weekly     47%  ━━━━━─────  resets in 3d 2h · 02:00 PM
-  └ Fable    71%  ━━━━━━━───  resets in 3d 2h · 02:00 PM · draws from weekly
+  5h         13%  █░░░░░░░░░  resets in 1h 27m · 12:50 PM
+  weekly     47%  █████░░░░░  resets in 3d 2h · 02:00 PM
+  └ Fable    71%  ███████░░░  resets in 3d 2h · 02:00 PM · draws from weekly
 
 Codex Pro 200 · live
-  weekly      9%  ━─────────  resets in 6d 9h · 08:25 PM
+  weekly      9%  █░░░░░░░░░  resets in 6d 9h · 08:25 PM
 
 Gemini · live
-  5h          6%  ━─────────  resets in 4h 5m · 05:56 PM
-  weekly      3%  ──────────  resets in 5d 22h · 12:21 PM
+  5h          6%  █░░░░░░░░░  resets in 4h 5m · 05:56 PM
+  weekly      3%  ░░░░░░░░░░  resets in 5d 22h · 12:21 PM
 ```
 
 **`ctxmeter`** — how full this session's context window is:
 
 ```
 $ ctxmeter
-  9b6977e9 dotfiles          23%  ━━────────  232k / 1000k · just now
+  9b6977e9 dotfiles          23%  ██░░░░░░░░  232k / 1000k · just now
 ```
 
 **`ccburn`** — what spent it:
@@ -215,7 +215,7 @@ only where `agy` is installed.
 ## ctxmeter — context-window usage
 
 ```sh
-ctxmeter                  # this session:  42%  ━━━━──────  420k / 1000k
+ctxmeter                  # this session:  42%  ████░░░░░░  420k / 1000k
 ctxmeter --all            # every session active in the last 24h
 ctxmeter --all --since 1  # ...in the last hour (the live agents)
 ctxmeter --session ID     # one specific session
@@ -230,8 +230,8 @@ the repo root) — and *labels the row with the session it picked*, because with
 several agents running that fallback is a guess. `--all` is the honest view:
 
 ```
-  9b6977e9 dotfiles          23%  ━━────────  232k / 1000k · just now
-  70c8a3b7 runtime           77%  ━━━━━━━━──  773k / 1000k · 3h ago
+  9b6977e9 dotfiles          23%  ██░░░░░░░░  232k / 1000k · just now
+  70c8a3b7 runtime           77%  ████████░░  773k / 1000k · 3h ago
   188 session(s) idle >24h omitted (--since N)
 ```
 
