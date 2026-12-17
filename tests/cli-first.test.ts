@@ -223,7 +223,7 @@ test("Codex shows its free resets and the plan names Codex itself uses", () =>
     }]);
     const text = (await run(["--codex", "--no-color"])).stdout;
     expect(text).toContain("Codex Business Premium");
-    expect(text).toMatch(/reset {5}1 available {2}expires in 28d 23h · /);
+    expect(text).toMatch(/reset {8}1  available {3}expires in 28d 23h · /);
 
     // No credits: no row, no key.
     await put("codex", codexStub(codexLimits({ rateLimitResetCredits: { availableCount: 0, credits: [] } }, "self_serve_business_newthing")), 0o755);
