@@ -138,6 +138,8 @@ test("ccmeter reads Gemini quota from agy usage, the older -p /usage, and agy's 
         reset_time: "1970-01-01T00:00:00Z" }] }] } } });
     const NEW = "[usage][--json]", OLD = "[--output-format][json][-p=/usage]";
     // Each stub logs its arguments, so the test sees every launch and what it was asked.
+    await put("open", `#!/bin/sh\necho "$*" >> "$HOME/open.calls"\n`);
+    await Bun.spawn(["chmod", "+x", join(home, "open")]).exited;
     const agy = async (script: string) => {
       await put("agy", `#!/bin/sh\nprintf '[%s]' "$@" >> "$HOME/agy.calls"; echo >> "$HOME/agy.calls"\n${script}\n`);
       await Bun.spawn(["chmod", "+x", join(home, "agy")]).exited;
@@ -164,6 +166,13 @@ test("ccmeter reads Gemini quota from agy usage, the older -p /usage, and agy's 
       // The other way round: -p says nothing, so what `agy usage` said is kept.
       [`[ "$1" = usage ] && { echo "Error: authentication service unavailable" >&2; exit 1; }; exit 3`, [NEW, OLD],
         (g) => expect(g.error).toBe("agy usage: authentication service unavailable")],
+      // A browser sign-in is caught by the guard's open: agy is stopped, not left waiting.
+      [`open "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google"; /bin/sleep 30`, [NEW],
+        (g) => expect(g.error).toContain("not logged in")],
+      // Any other open reaches the real one, also with a directory ahead of the guard
+      // (agy puts its bin there for the commands it runs); the guard once re-ran itself forever.
+      [`PATH="$HOME/agy-bin:$PATH:/usr/bin:/bin" open passthrough; printf '%s' '${usage}'`, [NEW],
+        (g) => expect(g.groups).toEqual([ok])],
       // JSON that isn't the usage envelope doesn't count as an answer.
       [`[ "$1" = usage ] && { printf '%s' '{"status":"SUCCESS"}'; exit 0; }; printf '%s' '${usage}'`, [NEW, OLD],
         (g) => expect(g.groups).toEqual([ok])],
@@ -173,4 +182,6 @@ test("ccmeter reads Gemini quota from agy usage, the older -p /usage, and agy's 
       expect(run.calls).toEqual(calls);
       check(run.gemini);
     }
+    // Only the passthrough case reached the real open; the sign-in URL never did.
+    expect((await readFile(join(home, "open.calls"), "utf8")).trim()).toBe("passthrough");
   }));

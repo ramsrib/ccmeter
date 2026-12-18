@@ -894,7 +894,7 @@ function loginGuard(): { dir: string; marker: string } {
 case "$*" in
   *accounts.google.com*antigravity*) : > ${JSON.stringify(marker)}; kill "$PPID" 2>/dev/null; exit 0 ;;
 esac
-PATH=\${PATH#${JSON.stringify(dir)}:}
+PATH=$(printf %s ":$PATH:" | sed -e "s|:$(dirname "$0"):|:|g" -e "s|^:||" -e "s|:\\$||")
 exec "$(basename "$0")" "$@"
 `,
     );
