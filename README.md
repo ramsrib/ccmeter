@@ -204,7 +204,10 @@ drops between readings marks the start of a new billing month. The file trims it
 past 8MB.
 
 JSON output and new history rows use snake_case keys. History's `at_ms` and
-`captured_at_ms` are Unix milliseconds. `resets_at` is ISO-8601 when provided.
+`captured_at_ms` are Unix milliseconds. `resets_at` is ISO-8601 when provided. Weekly
+windows in `--json` also carry `week_gone_pct`, how much of the week has passed: `pct`
+well above it runs out early, well below it expires unspent. Plain output says the same
+(`44% of week gone`) when it is piped or captured, for agents; a terminal doesn't show it.
 `ccburn` also reads older history rows.
 
 A plain or `--json` run exits 1 only when none of the picked providers could be

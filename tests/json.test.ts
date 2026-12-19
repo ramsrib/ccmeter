@@ -68,7 +68,7 @@ test("ccmeter JSON and history keys", async () => {
         keys(value.claude.five_hour, "pct resets_at");
         keys(value.claude.scoped[0], "label group window");
         keys(value.claude.scoped[0].window, "pct");
-        keys(value.codex.weekly, "pct resets_at");
+        keys(value.codex.weekly, value === json ? "pct resets_at week_gone_pct" : "pct resets_at"); // --json only
         expect(value.codex.weekly.resets_at).toBe(reset);
         keys(value.gemini.groups[0], "name weekly");
         keys(value.gemini.groups[0].weekly, "pct");
@@ -149,7 +149,7 @@ test("ccmeter reads Gemini quota from agy usage, the older -p /usage, and agy's 
       const gemini = JSON.parse(await cli("ccmeter", "--codex", "--gemini", "--json")).gemini;
       return { gemini, calls: (await readFile(join(home, "agy.calls"), "utf8")).trim().split("\n") };
     };
-    const ok = { name: "Gemini Models", five_hour: { pct: 0 }, weekly: { pct: 25, resets_at: reset } };
+    const ok = { name: "Gemini Models", five_hour: { pct: 0 }, weekly: { pct: 25, resets_at: reset, week_gone_pct: 99 } };
     const cases: [string, string[], (g: any) => void][] = [
       [`[ "$#" = 2 ] && [ "$1" = usage ] && [ "$2" = --json ] && printf '%s' '${usage}' && exit 0; exit 9`, [NEW], (g) => expect(g.groups).toEqual([ok])],
       // Older agy: help text on stdout, or an unknown-command error, then -p /usage.

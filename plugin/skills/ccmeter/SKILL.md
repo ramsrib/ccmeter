@@ -6,6 +6,8 @@ description: Read how much of the Claude, Codex or Gemini subscription is left (
 # ccmeter: subscription usage
 
 `ccmeter` prints one row per usage window: the percentage used and when it resets.
+Captured output also says how much of the week is gone on weekly rows: used well above
+that runs out early, well below it expires unspent.
 `ccburn` attributes what was spent, from local session logs. Both are CLIs from
 https://github.com/ramsrib/ccmeter.
 
@@ -23,7 +25,8 @@ Name the provider that will pay for the work, so unrelated windows don't count:
 ccmeter --claude                  # one provider: --claude, --codex, --gemini (combine any)
 ccmeter --claude --check --at 85  # one line: exit 0 all under 85%, 2 any at or over, 3 unreadable
 ccmeter --claude --json           # snake_case JSON: resets_at (ISO-8601) per window; a scoped
-                                  # cap shares its group's resets_at
+                                  # cap shares its group's resets_at. Weekly windows add
+                                  # week_gone_pct
 ccburn                            # what spent the current weekly window (else the last 7 days)
 ccburn --codex                    # the same for Codex
 ```

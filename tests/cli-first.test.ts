@@ -113,9 +113,34 @@ test("Claude is read through Claude Code's get_usage, in either payload shape", 
       keys(json.claude, payload === LIMITS_PAYLOAD ? "ok plan via weekly scoped" : "ok plan via five_hour weekly scoped");
       expect(json.claude.via).toBe("cli");
       expect(json.claude.plan).toBe("max");
-      expect(json.claude.weekly).toEqual({ pct: 30, resets_at: reset });
+      expect(json.claude.weekly).toEqual({ pct: 30, resets_at: reset, week_gone_pct: 99 });
       expect(json.claude.scoped).toEqual([{ label: "Fable", group: "weekly", window: { pct: 20, resets_at: reset } }]);
     }
+  }), 30_000);
+
+test("how much of the week is gone: in --json and captured output, never in a terminal", () =>
+  withHome(async ({ put, run, home }) => {
+    await put("claude", claudeStub(signedIn, usageReply(MODEL_SCOPED_PAYLOAD)), 0o755);
+    await put("codex", codexStub(codexLimits()), 0o755);
+    const args = ["--claude", "--codex"];
+    const json = JSON.parse((await run([...args, "--json"])).stdout);
+    expect(json.codex.weekly.week_gone_pct).toBe(99);
+    keys(json.claude.five_hour, "pct resets_at");
+    keys(json.claude.scoped[0].window, "pct resets_at");
+
+    const gone = (text: string) => text.split("\n").filter((l) => l.includes("% of week gone")).map((l) => l.trim().split(" ")[0]);
+    expect(gone((await run([...args, "--no-color"])).stdout)).toEqual(["weekly", "weekly"]); // not 5h, not Fable
+
+    let shown = "";
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/ccmeter.ts"), ...args, "--no-color"], {
+      env: { HOME: home, PATH: `${home}:/bin`, XDG_STATE_HOME: home, CCMETER_NO_HISTORY: "1", CCMETER_CODEX_DAEMON: "0" },
+      terminal: { cols: 120, rows: 40, data: (_t: unknown, d: Uint8Array) => void (shown += new TextDecoder().decode(d)) },
+    } as Parameters<typeof Bun.spawn>[1]);
+    await child.exited;
+    // The terminal can deliver its last output just after the exit.
+    for (let i = 0; i < 100 && !/Codex[^]*resets in/.test(shown); i++) await Bun.sleep(20);
+    expect(shown).toMatch(/Codex[^]*resets in/);
+    expect(gone(shown)).toEqual([]);
   }), 30_000);
 
 test("Claude: the CLI's \"signed out\" stands; a CLI that can't answer leaves the direct read", () =>

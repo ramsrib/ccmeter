@@ -53,6 +53,7 @@ import {
   makeStyle,
   money,
   pct,
+  weekGonePct,
   severity,
   severityColor,
   type Style,
@@ -75,6 +76,8 @@ const DIRECT_HINT = "--direct meters the claude.ai login instead, which may be a
 interface UsageWindow {
   pct: number;
   resetsAt?: string | number | null;
+  /** Weekly windows, set for --json: how much of the week has passed. */
+  weekGonePct?: number;
 }
 
 interface ClaudeUsage {
@@ -1255,6 +1258,11 @@ function windowRow(style: Style, label: string, w: UsageWindow | undefined, extr
   const col = severityColor(style, w.pct);
   const notes: string[] = [];
   if (severity(w.pct) === "crit" && w.pct >= 100) notes.push("at limit");
+  // Agents run plain `ccmeter` and capture it far more than they use --json, so captured
+  // output says how much of the week is gone. A terminal stays glanceable without it.
+  // Weekly rows only ("weekly", "└ weekly"): a scoped cap shares its parent's window.
+  const gone = !process.stdout.isTTY && label.endsWith("weekly") ? weekGonePct(w.resetsAt) : undefined;
+  if (gone !== undefined) notes.push(`${gone}% of week gone`);
   const reset = fmtReset(w.resetsAt);
   if (reset) notes.push(reset);
   if (extraNote) notes.push(extraNote);
@@ -1528,6 +1536,9 @@ async function main() {
   }
 
   if (values.json) {
+    // Not in history (already written): it follows from resets_at.
+    for (const w of [claude?.weekly, codex?.weekly, ...(gemini?.groups ?? []).map((g) => g.weekly)])
+      if (w) w.weekGonePct = weekGonePct(w.resetsAt);
     const out = {
       ...(claude ? { claude } : {}),
       ...(codex ? { codex } : {}),
