@@ -118,6 +118,20 @@ test("Claude is read through Claude Code's get_usage, in either payload shape", 
     }
   }), 30_000);
 
+test("only the weekly row says how much of the week is gone, not 5h or a cap that draws from the week", () =>
+  withHome(async ({ put, run }) => {
+    const half = new Date(Date.now() + 84 * 3600_000).toISOString();
+    const payload = { five_hour: weekly(10), seven_day: { utilization: 30, resets_at: half }, model_scoped: [{ display_name: "Fable", utilization: 20, resets_at: half }] };
+    await put("claude", claudeStub(signedIn, usageReply(payload)), 0o755);
+    const { stdout } = await run(["--claude", "--no-color"]);
+    const row = (name: string) => stdout.split("\n").find((l) => l.trimStart().startsWith(name)) ?? "";
+    expect(row("weekly")).toMatch(/30% .* 50% of week gone · resets in 3d 1[12]h/);
+    for (const other of ["5h", "└ Fable"]) {
+      expect(row(other)).toContain("resets in");
+      expect(row(other)).not.toContain("week gone");
+    }
+  }), 30_000);
+
 test("Claude: the CLI's \"signed out\" stands; a CLI that can't answer leaves the direct read", () =>
   withHome(async ({ put, run, home }) => {
     await put(".claude/.credentials.json", login);

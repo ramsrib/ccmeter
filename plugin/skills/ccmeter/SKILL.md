@@ -5,7 +5,9 @@ description: Read how much of the Claude, Codex or Gemini subscription is left (
 
 # ccmeter: subscription usage
 
-`ccmeter` prints one row per usage window: the percentage used and when it resets.
+`ccmeter` prints one row per usage window: the percentage used and when it resets. Weekly
+rows also show how much of the week is gone: used well above that will run out early,
+well below it will expire unspent.
 `ccburn` attributes what was spent, from local session logs. Both are CLIs from
 https://github.com/ramsrib/ccmeter.
 

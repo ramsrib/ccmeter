@@ -48,6 +48,7 @@ import {
   codexPlanLabel,
   colorEnabled,
   fmtReset,
+  fmtWeekGone,
   humanAgo,
   humanDelta,
   makeStyle,
@@ -1255,6 +1256,9 @@ function windowRow(style: Style, label: string, w: UsageWindow | undefined, extr
   const col = severityColor(style, w.pct);
   const notes: string[] = [];
   if (severity(w.pct) === "crit" && w.pct >= 100) notes.push("at limit");
+  // Weekly rows only ("weekly", "└ weekly"); a scoped cap shares its parent's window.
+  const gone = label.endsWith("weekly") ? fmtWeekGone(w.resetsAt) : "";
+  if (gone) notes.push(gone);
   const reset = fmtReset(w.resetsAt);
   if (reset) notes.push(reset);
   if (extraNote) notes.push(extraNote);

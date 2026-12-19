@@ -91,6 +91,24 @@ export function fmtReset(
   return `resets ${humanDelta(delta)} · ${clock}`;
 }
 
+const WEEK_MS = 7 * 86_400_000;
+
+/**
+ * "45% of week gone" for a weekly window, from when it resets. Next to the percent
+ * used it shows whether the window is being spent faster or slower than time passes.
+ * Empty when the reset is unknown, past, or further off than a week.
+ */
+export function fmtWeekGone(
+  resetsAt: string | number | null | undefined,
+  now = Date.now(),
+): string {
+  if (resetsAt == null) return "";
+  const left = (typeof resetsAt === "number" ? resetsAt : Date.parse(resetsAt)) - now;
+  // A fresh window can read a moment over 7 days; NaN fails both tests.
+  if (!(left > 0 && left <= WEEK_MS + 60_000)) return "";
+  return `${pct(Math.max(0, (1 - left / WEEK_MS) * 100))} of week gone`;
+}
+
 /** "in 3h 12m" for a forward duration in ms. */
 export function humanDelta(ms: number): string {
   const s = Math.round(ms / 1000);
