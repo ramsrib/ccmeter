@@ -59,13 +59,16 @@ const PRICES: [string, Price][] = [
   ["claude-mythos-5-1", { input: 10, output: 50, cacheRead: 0.25 }],
   ["claude-fable", { input: 10, output: 50, cacheRead: 1 }],
   ["claude-mythos", { input: 10, output: 50, cacheRead: 1 }],
+  ["claude-opus-5-6", { input: 4, output: 20, cacheRead: 0.2 }],
   ["claude-opus-5-5", { input: 4, output: 20, cacheRead: 0.2 }],
   ["claude-opus", { input: 5, output: 25, cacheRead: 0.5 }],
+  ["claude-sonnet-5-6", { input: 2, output: 10, cacheRead: 0.1 }],
+  ["claude-sonnet-5-5", { input: 2, output: 10, cacheRead: 0.1 }],
   ["claude-sonnet-5", { input: 2, output: 10, cacheRead: 0.2 }],
   ["claude-sonnet", { input: 3, output: 15, cacheRead: 0.3 }],
   ["claude-haiku", { input: 1, output: 5, cacheRead: 0.1 }],
 ];
-const UNKNOWN_CLAUDE = PRICES.find(([p]) => p === "claude-opus-5-5")![1];
+const UNKNOWN_CLAUDE = PRICES.find(([p]) => p === "claude-opus-5-6")![1];
 
 function claudePrice(model: string): Price {
   const bare = model.replace(/\[1m\]$/, "").replace(/^[a-z]+\//, ""); // "work/claude-…" prefixes
