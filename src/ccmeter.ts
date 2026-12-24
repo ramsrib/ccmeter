@@ -39,7 +39,7 @@ import { createConnection } from "node:net";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { claudeRouteFromEnv, loadAgyToken, loadClaudeCreds, routeAuth, type ClaudeRoute } from "./lib/creds.ts";
+import { claudeRouteFromEnv, keychainWouldPrompt, loadAgyToken, loadClaudeCreds, routeAuth, type ClaudeRoute } from "./lib/creds.ts";
 import { appendHistory } from "./lib/history.ts";
 import { stringifyJson } from "./lib/json.ts";
 import { jsonlRecursive, readJsonl } from "./lib/walk.ts";
@@ -153,7 +153,7 @@ async function getClaudeUsage(direct: boolean, others: Promise<unknown> | null =
     if (!route.authToken && !route.apiKey && !route.oauthToken) {
       // A gateway in front of the login: Claude Code forwards the OAuth token.
       const creds = await loadClaudeCreds();
-      if (!creds) return { ok: false, error: "not logged in — run: claude login" };
+      if (!creds) return { ok: false, error: (await keychainWouldPrompt()) ? KEYCHAIN_LOCKED : NOT_LOGGED_IN };
       loginToken = creds.token;
     }
     return getGatewayUsage(route, loginToken);
@@ -181,6 +181,7 @@ async function getClaudeUsage(direct: boolean, others: Promise<unknown> | null =
 }
 
 const NOT_LOGGED_IN = "not logged in — run: claude login";
+const KEYCHAIN_LOCKED = "the login Keychain is locked — unlock it on this Mac's screen";
 const CLAUDE_DIRECT_TIMEOUT_MS = 10_000;
 
 /**
@@ -206,6 +207,8 @@ const CLAUDE_DIRECT_TIMEOUT_MS = 10_000;
  * the CLI is all there is, and the run waits for it.
  */
 async function getClaudeLogin(direct: boolean, others: Promise<unknown> | null): Promise<ClaudeUsage> {
+  // Claude Code reads the Keychain too, and would wait behind the same dialog.
+  if (await keychainWouldPrompt()) return readClaudeDirect();
   let cli: ReturnType<typeof getClaudeCli> | undefined;
   try {
     if (others) cli = getClaudeCli(direct);
@@ -229,7 +232,7 @@ async function getClaudeLogin(direct: boolean, others: Promise<unknown> | null):
 async function readClaudeDirect(): Promise<ClaudeUsage> {
   try {
     const creds = await loadClaudeCreds();
-    if (!creds) return { ok: false, error: NOT_LOGGED_IN };
+    if (!creds) return { ok: false, error: (await keychainWouldPrompt()) ? KEYCHAIN_LOCKED : NOT_LOGGED_IN };
     const u = await getOAuthUsage(creds.token, creds.subscriptionType);
     return u.ok ? { ...u, via: "api" } : u;
   } catch (e) {
@@ -985,7 +988,7 @@ interface AgyRun {
 }
 
 /** One agy run, stopped at `deadline` (ms since the epoch). */
-function runAgy(args: string[], deadline: number): Promise<AgyRun> {
+function runAgy(args: string[], deadline: number, env: NodeJS.ProcessEnv): Promise<AgyRun> {
   return new Promise((resolve) => {
     const guard = loginGuard();
     const run: AgyRun = { out: "", err: "" };
@@ -1004,7 +1007,7 @@ function runAgy(args: string[], deadline: number): Promise<AgyRun> {
     try {
       child = spawn("agy", args, {
         cwd: tmpdir(),
-        env: { ...process.env, PATH: `${guard.dir}:${process.env.PATH ?? ""}` },
+        env: { ...process.env, ...env, PATH: `${guard.dir}:${process.env.PATH ?? ""}` },
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch {
@@ -1060,7 +1063,8 @@ function agyEnvelope(out: string): any {
  */
 async function getGeminiUsage(): Promise<GeminiUsage> {
   const deadline = Date.now() + GEMINI_TIMEOUT_MS;
-  let run = await runAgy(["usage", "--json"], deadline);
+  const env = (await keychainWouldPrompt()) ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" } : {};
+  let run = await runAgy(["usage", "--json"], deadline, env);
   let label = "agy usage";
   // `agy usage` answers with the envelope or one of its own errors. Anything else
   // (help text, "unknown command", a silent failure) means an agy without the
@@ -1069,7 +1073,7 @@ async function getGeminiUsage(): Promise<GeminiUsage> {
   const answered = (r: AgyRun) => agyEnvelope(r.out) !== undefined || knownError(agyErrorLine(r.err));
   if (!run.absent && !run.loginRequired && !run.timedOut && !run.spawnError && !answered(run)) {
     const first = run;
-    run = await runAgy(["--output-format", "json", "-p=/usage"], deadline);
+    run = await runAgy(["--output-format", "json", "-p=/usage"], deadline, env);
     label = "agy /usage";
     // Neither route answered: keep what `agy usage` said, if it said anything.
     if (!answered(run) && !run.loginRequired && agyErrorLine(first.err) && !agyErrorLine(run.err)) {

@@ -34,6 +34,29 @@ async function stdoutOf(cmd: string, args: string[]): Promise<string | null> {
   }
 }
 
+// Prints "<error> <state>"; bit 0 of the state is "unlocked". Asking never prompts.
+const KEYCHAIN_STATE_JS =
+  'ObjC.import("Security"); var k = Ref(), s = Ref(); $.SecKeychainCopyDefault(k); $.SecKeychainGetStatus(k[0], s) + " " + s[0]';
+
+let keychainShut: Promise<boolean> | undefined;
+
+/**
+ * Whether reading the login Keychain would put a password dialog on this Mac's
+ * screen with nobody asking: it is locked, and this run is a background one
+ * (launchd, an agent). `security`, Claude Code and agy would each wait behind
+ * that dialog forever; one crash of securityd left a scheduled ccmeter hanging
+ * every hour (2026-12-23). Then the sign-in files are all there is.
+ * At a terminal the dialog is the way in, and over ssh the read fails by itself.
+ */
+export function keychainWouldPrompt(): Promise<boolean> {
+  return (keychainShut ??= (async () => {
+    if (process.platform !== "darwin" || process.stdin.isTTY || process.env.SSH_CONNECTION) return false;
+    const out = await stdoutOf("osascript", ["-l", "JavaScript", "-e", KEYCHAIN_STATE_JS]);
+    const m = out?.trim().match(/^0 (\d+)$/);
+    return !!m && (Number(m[1]) & 1) === 0;
+  })());
+}
+
 const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
 const CLAUDE_CREDS_FILE = join(homedir(), ".claude", ".credentials.json");
 const CODEX_AUTH_FILE = join(homedir(), ".codex", "auth.json");
@@ -78,10 +101,11 @@ async function claudeKeychainItems(): Promise<{ service: string; account: string
 export async function loadClaudeCreds(): Promise<ClaudeCreds | null> {
   // 1. macOS Keychain — freshest. `security` is absent on Linux → falls through.
   try {
-    const items = await claudeKeychainItems();
+    const shut = await keychainWouldPrompt();
+    const items = shut ? [] : await claudeKeychainItems();
     // No enumeration (non-macOS, or dump-keychain refused)? Still try the plain
     // service lookup, which is correct whenever there's only one item.
-    if (items.length === 0) items.push({ service: CLAUDE_KEYCHAIN_SERVICE, account: "" });
+    if (items.length === 0 && !shut) items.push({ service: CLAUDE_KEYCHAIN_SERVICE, account: "" });
 
     const found: ClaudeCreds[] = [];
     for (const { service, account } of items) {
@@ -256,7 +280,7 @@ function parseAgyToken(raw: string): AgyToken | null {
  * unless agy is configured to use only the file. agy refreshes it when it runs.
  */
 export async function loadAgyToken(): Promise<AgyToken | null> {
-  if (process.platform === "darwin" && process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "true") {
+  if (process.platform === "darwin" && process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "true" && !(await keychainWouldPrompt())) {
     const out = await stdoutOf("security", ["find-generic-password", "-s", AGY_KEYCHAIN_SERVICE, "-a", AGY_KEYCHAIN_ACCOUNT, "-w"]);
     const raw = out?.trim() ?? "";
     if (raw) {
