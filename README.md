@@ -83,7 +83,9 @@ On Claude Code older than 2.1.275, add the marketplace first:
 Runs on **node ≥ 22.18** or **[bun](https://bun.sh)**, preferring bun when both
 are present (13ms startup vs 39ms). There is no build step and no dependencies —
 the tools are TypeScript executed directly, by bun natively or by node's type
-stripping. That means the source must stay erasable-only: no `enum`, no
+stripping. The commands start bun without the current directory's `.env` and
+`bunfig.toml`, so the repo you run them in can't change which account they read. No
+build step also means the source must stay erasable-only: no `enum`, no
 `namespace`, no constructor parameter properties, or node will refuse to run it.
 
 ## ccmeter — subscription usage
@@ -212,8 +214,13 @@ well above it runs out early, well below it expires unspent. Plain output says t
 
 A plain or `--json` run exits 1 only when none of the picked providers could be
 read, and 0 otherwise. To gate on quota, use `--check` (0 all under `--at`, 2 one
-at or over it, 3 a provider unreadable). Without a provider flag, Gemini counts
+at or over it, 3 a provider unreadable). A Codex snapshot with a window that has
+reset since it was taken counts as unreadable there: how full that window is now
+isn't known. Without a provider flag, Gemini counts
 only where `agy` is installed.
+
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed in all three tools: they read that
+profile's login, sessions and settings instead of `~/.claude` and `~/.codex`.
 
 ## ctxmeter — context-window usage
 
@@ -222,12 +229,13 @@ ctxmeter                  # this session:  42%  ████░░░░░░  
 ctxmeter --all            # every session active in the last 24h
 ctxmeter --all --since 1  # ...in the last hour (the live agents)
 ctxmeter --session ID     # one specific session
-ctxmeter --threshold 80   # exit 1 at/above 80% — for hooks and guards
+ctxmeter --threshold 80   # exit 1 at/above 80% — for hooks and guards (--all: any session)
 ctxmeter --json
 ```
 
 **Which session?** Inside a session it reads `$CLAUDE_CODE_SESSION_ID`; a hook
-passes `--transcript`. Both are exact. From a plain terminal neither exists, so
+passes `--transcript`. Both are exact, and a session with no transcript yet reads as
+indeterminate. From a plain terminal neither exists, so
 it falls back to the newest transcript for the current directory (walking up to
 the repo root) — and *labels the row with the session it picked*, because with
 several agents running that fallback is a guess. `--all` is the honest view:
@@ -246,12 +254,15 @@ and takes the newest main-thread assistant message's `usage` block:
 Input-only, matching the `context_window.used_percentage` that Claude Code's own
 statusLine reports, so `ctxmeter` agrees with `/context`. Reading the *newest*
 message rather than the largest is what makes it survive compaction — after a
-compact the prompt shrinks and `cache_read` drops with it.
+compact the prompt shrinks and `cache_read` drops with it. Between a compact and the
+next reply there is no such message yet, so usage is indeterminate.
 
-The window size appears nowhere in the transcript (a 1M session logs its model
-as plain `claude-opus-4-8`), so it is inferred from the configured model's
-`[1m]` suffix and self-corrects when observed usage exceeds it. Override with
-`--limit` or `CTXMETER_LIMIT`.
+The window size appears nowhere in the transcript, so it comes from the model the
+session recorded: 1M for the ones Claude Code runs that way by default (Fable, Opus 4.7
+and later, Sonnet 5 and later, Haiku 5.5; not with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`),
+and for the others 200k, or 1M when the configured model is that one with a `[1m]`
+suffix. It self-corrects when observed usage exceeds it. Override with `--limit` or
+`CTXMETER_LIMIT`.
 
 Exit status: `0` normal, `1` at/above `--threshold`, `2` usage indeterminate —
 so a guard that cannot read usage fails closed rather than reading as idle.
@@ -260,7 +271,7 @@ so a guard that cannot read usage fails closed rather than reading as idle.
 
 ```sh
 ccburn                       # since each provider's weekly window started
-ccburn --since 6h            # or 2d, 1w, an ISO date
+ccburn --since 6h            # or 2d, 1w, an ISO date (from local midnight)
 ccburn --by model            # group by project (default), model or caller
 ccburn --model fable         # only Fable calls: which projects ate the Fable cap
 ccburn --timeline            # every hour, not just the five steepest
@@ -285,16 +296,18 @@ were asked, and the steepest hours.
   An hour's `+N%` is what its turns caused; the `read` note beside it is what
   the snapshots taken in that hour said, which can lag the turns behind them.
   Alongside points, tokens are priced in USD at [OpenAI's standard API rates](https://developers.openai.com/api/docs/pricing)
-  (as of 2026-10-17), an estimate for comparison with Claude, not subscription
+  (as of 2026-12-28), an estimate for comparison with Claude, not subscription
   billing. Requests above 272,000 input tokens use long-context rates (2x input
   and cached input, 1.5x output); missing prompt sizes use short rates. Unknown
   models fall back to gpt-6.1-sol rates. Older compressed `*.jsonl.zst` rollouts
-  are read alongside plain `*.jsonl`, so archived days remain in the history.
+  are read alongside plain `*.jsonl`, and archived sessions alongside current ones, so
+  archived days remain in the history.
 - **Claude** transcripts carry tokens but no percentages, so Claude spend is
   priced at Anthropic's API rates: an estimate of each share, not the
   subscription's own accounting. A session's subagents roll into its row. With
   `ccmeter` history on disk, each hour also shows what the 5h and weekly windows
-  read, and the default window starts at the weekly reset; without it, the last
+  read, and the default window starts at the weekly reset (the earliest one, when a
+  gateway is metered besides the login); without it, the last
   7 days.
 - **Gemini** reads step usage and model names from local Antigravity CLI and
   desktop conversation databases under `~/.gemini/antigravity-cli` and
@@ -335,6 +348,7 @@ bin/ccburn
 src/
   lib/creds.ts     locate Claude / Codex / agy credentials (Keychain and local files)
   lib/antigravity.ts  read local Antigravity conversation usage and workspaces
+  lib/dirs.ts      Claude Code's and Codex's directories, and their overrides
   lib/format.ts    color, utilization bars, percent / reset-time / money formatting
   lib/history.ts   the readings log ccmeter appends and ccburn reads
   lib/walk.ts      find/read *.jsonl and *.jsonl.zst (no bun Glob, so node works too)
