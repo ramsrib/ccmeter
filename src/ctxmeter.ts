@@ -22,7 +22,7 @@ import { VERSION } from "./lib/version.ts";
 import { parseArgs } from "node:util";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { open, readFile, stat } from "node:fs/promises";
 import { claudeDir } from "./lib/dirs.ts";
 import { jsonlOneLevel } from "./lib/walk.ts";
@@ -79,7 +79,8 @@ function mainCheckout(dir: string): string | undefined {
     const git = join(dir, ".git");
     if (existsSync(git)) {
       try {
-        return readFileSync(git, "utf8").match(/^gitdir: (.*)\/\.git\/worktrees\//)?.[1] ?? dir;
+        // Relative to the worktree when git was told to link them that way.
+        return resolve(dir, readFileSync(git, "utf8").match(/^gitdir: (.*)\/\.git\/worktrees\//)?.[1] ?? "");
       } catch {
         return dir; // a directory: not a worktree
       }

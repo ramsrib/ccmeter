@@ -48,11 +48,12 @@ test.concurrent("settings are the session's project's, wherever ctxmeter runs", 
     await put("main/.git/HEAD", "");
     await put("main/sub/x", "");
     await put("tree/.git", `gitdir: ${join(home, "main/.git/worktrees/tree")}\n`);
+    await put("near/tree/.git", "gitdir: ../../main/.git/worktrees/near\n"); // git worktree add --relative-paths
     await put("plain/x", "");
-    await Promise.all([session("shared", "shared", "shared/deep/er"), session("sub", "main/sub"), session("tree", "tree"), session("plain", "plain")]);
+    await Promise.all([session("shared", "shared", "shared/deep/er"), session("sub", "main/sub"), session("tree", "tree"), session("near", "near/tree"), session("plain", "plain")]);
     const code = async (cwd: string, ...args: string[]) => (await tool("ctxmeter", [...args, "--threshold", "80"], {}, join(home, cwd))).code;
     for (const cwd of ["plain", "shared", "main/sub"])
-      expect(await Promise.all(["shared", "sub", "tree", "plain"].map((id) => code(cwd, "--session", id)))).toEqual([1, 1, 1, 0]);
+      expect(await Promise.all(["shared", "sub", "tree", "near", "plain"].map((id) => code(cwd, "--session", id)))).toEqual([1, 1, 1, 1, 0]);
     expect(await code("plain", "--all")).toBe(1);
   }));
 
