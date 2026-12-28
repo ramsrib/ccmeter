@@ -29,13 +29,13 @@ ctxmeter --session ID         # one specific session
 ctxmeter --threshold 80       # exit 1 at or above 80%
 ```
 
-Exit: 0 normal, 1 at or above `--threshold`, 2 usage could not be determined.
+Exit: 0 normal, 1 at or above `--threshold` (with `--all`, any session), 2 usage could
+not be determined (also right after a compaction, until the next reply).
 
 ## Reading the number
 
-- The percentage is against the window ctxmeter infers from the configured model
-  (200k when it can't tell). On a 1M-context model, pass `--limit 1000000`, or the
-  same transcript reads five times fuller than it is.
+- The percentage is against the window of the model the session recorded (200k when
+  ctxmeter can't tell). If a model it doesn't know has a larger one, pass `--limit`.
 - Claude Code compacts before the window is completely full. For how close compaction
   is, the user's `/context` command is authoritative; ctxmeter is for a quick number,
   for scripts and hooks, and for comparing sessions.

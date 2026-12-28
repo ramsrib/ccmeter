@@ -11,10 +11,10 @@
  * Taking the *newest* message (not the max) is what makes this survive
  * compaction — after a compact the prompt shrinks and `cache_read` drops with it.
  *
- * Window size is not recorded anywhere in the transcript: a 1M session logs its
- * model as plain "claude-opus-4-8", identical to a 200k one. We infer it from
- * the configured model's `[1m]` suffix, and self-correct if the observed usage
- * proves the window must be larger.
+ * Window size is not recorded in the transcript, so it comes from the recorded
+ * model: current ones run with 1M by default, Opus 4.6 and Sonnet 4.6 only when
+ * the configured model carries a `[1m]` suffix. It self-corrects if the observed
+ * usage proves the window must be larger.
  *
  * Flags: --json | --limit N | --threshold N (exit 1 at/above N%) | --transcript P
  */
@@ -24,6 +24,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { open, readFile, stat } from "node:fs/promises";
+import { claudeDir } from "./lib/dirs.ts";
 import { jsonlOneLevel } from "./lib/walk.ts";
 import { bar, colorEnabled, humanAgo, makeStyle, pct, severityColor, type Style } from "./lib/format.ts";
 
@@ -56,25 +57,41 @@ function sessionId(transcript: string): string {
   return (transcript.split("/").pop() ?? "").replace(/\.jsonl$/, "");
 }
 
-/** The configured model carries the only `[1m]` marker we ever see. */
-function configuredWindow(): number {
+/** The configured model, by Claude Code's precedence: project local, project, user. */
+function configuredModel(): string | undefined {
   for (const p of [
-    join(homedir(), ".claude", "settings.json"),
     join(process.cwd(), ".claude", "settings.local.json"),
     join(process.cwd(), ".claude", "settings.json"),
+    join(claudeDir(), "settings.json"),
   ]) {
     if (!existsSync(p)) continue;
     try {
       const model = JSON.parse(readFileSync(p, "utf8")).model;
-      if (typeof model === "string" && model.includes("[1m]")) return LARGE_WINDOW;
+      if (typeof model === "string") return model;
     } catch {
-      // unreadable / malformed — fall through to the default
+      // unreadable / malformed — fall through to the next
     }
   }
-  return SMALL_WINDOW;
+  return undefined;
 }
 
-const PROJECTS = join(homedir(), ".claude", "projects");
+// The first version of each family that runs with the 1M window without a `[1m]`
+// suffix (https://code.claude.com/docs/en/model-config, "Extended context", 2026-12-28).
+const LARGE_SINCE: Record<string, number> = { fable: 0, opus: 407, sonnet: 500, haiku: 505 };
+
+/** The context window of a session that recorded `model`. */
+function windowOf(model: string | undefined): number {
+  // "claude-opus-4-8" is 408; the date in "claude-sonnet-4-20250514" is no minor version.
+  const m = model?.match(/claude-(fable|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?!\d)/);
+  const version = m ? Number(m[2]) * 100 + Number(m[3] ?? 0) : 0;
+  if (m && version >= LARGE_SINCE[m[1]!]! && process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT !== "1") return LARGE_WINDOW;
+  // The suffix is on the configured model, which counts only when it is the one recorded here.
+  const configured = configuredModel();
+  const family = configured?.match(/fable|opus|sonnet|haiku/)?.[0];
+  return configured?.includes("[1m]") && (!m || !family || family === m[1]) ? LARGE_WINDOW : SMALL_WINDOW;
+}
+
+const PROJECTS = join(claudeDir(), "projects");
 
 async function transcriptForSession(id: string): Promise<string | null> {
   if (!existsSync(PROJECTS)) return null;
@@ -97,8 +114,9 @@ async function allTranscripts(): Promise<{ path: string; mtime: number }[]> {
 }
 
 /**
- * Inside a session `CLAUDE_CODE_SESSION_ID` names it exactly; hooks pass
- * `--transcript`. From a bare terminal neither exists, so we guess the newest
+ * Inside a session `CLAUDE_CODE_SESSION_ID` names it exactly (and a session with
+ * no transcript yet has no reading: another session's would answer for it); hooks
+ * pass `--transcript`. From a bare terminal neither exists, so we guess the newest
  * transcript for this cwd — with many agents running that is a coin flip, so the
  * caller reports `resolvedBy: "guess"` and prints which session it landed on.
  */
@@ -106,7 +124,7 @@ async function findTranscript(): Promise<{ path: string; how: Ctx["resolvedBy"] 
   const id = process.env.CLAUDE_CODE_SESSION_ID;
   if (id) {
     const p = await transcriptForSession(id);
-    if (p) return { path: p, how: "env" };
+    return p ? { path: p, how: "env" } : null;
   }
 
   // Claude Code slugifies the session's cwd (usually a repo root) by replacing
@@ -114,11 +132,11 @@ async function findTranscript(): Promise<{ path: string; how: Ctx["resolvedBy"] 
   // walk up until a project dir matches.
   const transcripts = await allTranscripts();
   const home = homedir();
-  for (let dir = process.cwd(); dir.startsWith(home); dir = dirname(dir)) {
+  for (let dir = process.cwd(); ; dir = dirname(dir)) {
     const prefix = join(PROJECTS, dir.replace(/[^a-zA-Z0-9]/g, "-")) + "/";
     const newest = transcripts.find((t) => t.path.startsWith(prefix));
     if (newest) return { path: newest.path, how: "guess" };
-    if (dir === home) break; // dirname(home) escapes the loop guard on some paths
+    if (dir === home || dir === dirname(dir)) break;
   }
   return null;
 }
@@ -161,14 +179,25 @@ function scan(text: string, transcript: string, limitOverride?: number): Ctx {
   const lines = text.split("\n");
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
-    if (!line || !line.includes('"usage"')) continue;
+    if (!line || !(line.includes('"usage"') || line.includes('"compact_boundary"'))) continue;
     let rec: any;
     try {
       rec = JSON.parse(line);
     } catch {
       continue; // partial line (transcript is appended to live)
     }
-    if (rec.type !== "assistant" || rec.isSidechain) continue; // subagents have their own windows
+    if (rec.isSidechain) continue; // subagents have their own windows
+    // Compacted, and no reply since: the usage above is the old context's. The boundary's
+    // own postTokens leaves out the system prompt and tools (a third of the next prompt).
+    if (rec.type === "system" && rec.subtype === "compact_boundary")
+      return {
+        ok: false,
+        error: "compacted since the last reply; usage is known again after the next one",
+        transcript,
+        session: sessionId(transcript),
+        project: projectLabel(transcript),
+      };
+    if (rec.type !== "assistant") continue;
     const u = rec.message?.usage;
     const model = rec.message?.model;
     if (!u || model === "<synthetic>") continue; // synthetic turns carry no real usage
@@ -182,7 +211,7 @@ function scan(text: string, transcript: string, limitOverride?: number): Ctx {
     const usedWithOutput = used + (u.output_tokens ?? 0);
 
     // A window we thought was 200k but that holds >200k was always the big one.
-    let limit = limitOverride ?? configuredWindow();
+    let limit = limitOverride ?? windowOf(model);
     const inferredLimit = !limitOverride && usedWithOutput > limit;
     if (inferredLimit) limit = LARGE_WINDOW;
 
@@ -218,8 +247,9 @@ usage: ctxmeter [--all] [--session ID] [--transcript PATH] [--json]
   --session ID   a specific session id
   --transcript P a specific transcript file (what hooks pass)
   --json         machine-readable JSON
-  --limit N      context window size in tokens (default: inferred from settings model)
-  --threshold N  exit 1 when usage is at/above N% (for hooks and guards)
+  --limit N      context window size in tokens (default: from the session's model)
+  --threshold N  exit 1 when usage is at/above N% (for hooks and guards);
+                 with --all, when any listed session is
   --no-color     disable ANSI color
   -h, --help     show this help
   -V, --version  print the version
@@ -280,6 +310,13 @@ async function main() {
     process.exit(2);
   }
 
+  // A threshold that can't be read must not pass as one that wasn't reached.
+  const threshold = values.threshold === undefined ? undefined : Number(values.threshold.trim() || NaN);
+  if (threshold !== undefined && !Number.isFinite(threshold)) {
+    console.error(`ctxmeter: --threshold must be a number like 80, got "${values.threshold}"`);
+    process.exit(2);
+  }
+
   const style = makeStyle(values["no-color"] ? false : colorEnabled());
   const now = Date.now();
 
@@ -306,6 +343,8 @@ async function main() {
       if (!results.length) console.error("ctxmeter: no sessions with usage in that window");
     }
     if (!results.length) process.exit(2);
+    // exitCode, not exit(): a long --json list may still be on its way out.
+    if (threshold !== undefined && results.some((c) => c.pct! >= threshold)) process.exitCode = 1;
     return;
   }
 
@@ -326,7 +365,9 @@ async function main() {
 
   const ctx: Ctx = transcript
     ? { ...(await readContext(transcript, limitOverride)), resolvedBy: how }
-    : { ok: false, error: "no transcript found (run inside a session, or pass --session/--transcript)" };
+    : { ok: false, error: process.env.CLAUDE_CODE_SESSION_ID
+        ? `no transcript for this session (${process.env.CLAUDE_CODE_SESSION_ID}) yet`
+        : "no transcript found (run inside a session, or pass --session/--transcript)" };
 
   if (values.json) {
     console.log(JSON.stringify(ctx, null, 2));
@@ -341,8 +382,7 @@ async function main() {
 
   // Usage we could not determine must never read as "plenty of room".
   if (!ctx.ok) process.exit(2);
-  const threshold = values.threshold ? Number(values.threshold) : undefined;
-  if (threshold !== undefined && Number.isFinite(threshold) && ctx.pct! >= threshold) process.exit(1);
+  if (threshold !== undefined && ctx.pct! >= threshold) process.exit(1);
 }
 
 main().catch((e) => {
