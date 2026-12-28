@@ -34,6 +34,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { readAntigravity, type AntigravityUsage } from "./lib/antigravity.ts";
+import { claudeDir, codexDir } from "./lib/dirs.ts";
 import { readHistory, type HistoryEntry } from "./lib/history.ts";
 import { stringifyJson } from "./lib/json.ts";
 import { codexPlanLabel, colorEnabled, makeStyle, type Style } from "./lib/format.ts";
@@ -44,7 +45,7 @@ const WEEK_MS = 7 * 24 * 3600 * 1000;
 
 // ------------------------------------------------------------------ pricing
 
-// USD per million tokens at Anthropic's API rates (as of 2026-11-10). Only the
+// USD per million tokens at Anthropic's API rates (as of 2026-12-28). Only the
 // ratios matter here; they turn a mix of models and cache behaviour into one
 // comparable number. First match wins, so longer prefixes come first.
 interface Price {
@@ -66,20 +67,27 @@ const PRICES: [string, Price][] = [
   ["claude-sonnet-5-5", { input: 2, output: 10, cacheRead: 0.1 }],
   ["claude-sonnet-5", { input: 2, output: 10, cacheRead: 0.2 }],
   ["claude-sonnet", { input: 3, output: 15, cacheRead: 0.3 }],
+  ["claude-haiku-5-5", { input: 0.1, output: 0.5, cacheRead: 0.01 }],
   ["claude-haiku", { input: 1, output: 5, cacheRead: 0.1 }],
 ];
 const UNKNOWN_CLAUDE = PRICES.find(([p]) => p === "claude-opus-5-6")![1];
 
-function claudePrice(model: string): Price {
+function claudePrice(model: string, promptTokens: number): Price {
   const bare = model.replace(/\[1m\]$/, "").replace(/^[a-z]+\//, ""); // "work/claude-…" prefixes
+  // The one Claude model with a prompt-size tier: every rate is 5x above 100K input tokens.
+  if (bare.startsWith("claude-haiku-5-5") && promptTokens > 100_000) return { input: 0.5, output: 2.5, cacheRead: 0.05 };
   return PRICES.find(([p]) => bare.startsWith(p))?.[1] ?? UNKNOWN_CLAUDE;
 }
 
-// USD per million tokens at OpenAI's standard API rates (as of 2026-10-17).
+// USD per million tokens at OpenAI's standard API rates (as of 2026-12-28).
 // https://developers.openai.com/api/docs/pricing
 // First match wins, so longer prefixes come first. Requests above 272K input
 // tokens use 2x input/cache and 1.5x output rates for the entire request.
 const CODEX_PRICES: [string, Price][] = [
+  ["gpt-6.3-astra", { input: 8, cacheRead: 0.4, output: 40 }],
+  ["gpt-6.2-astra", { input: 8, cacheRead: 0.4, output: 40 }],
+  ["gpt-6.2-sol", { input: 2, cacheRead: 0.1, output: 10 }],
+  ["gpt-6.1-terra", { input: 1, cacheRead: 0.05, output: 5 }],
   ["gpt-6.1-sol", { input: 2, cacheRead: 0.1, output: 10 }],
   ["gpt-6-astra", { input: 10, cacheRead: 1, output: 50 }],
   ["gpt-6-luna", { input: 0.1, cacheRead: 0.01, output: 0.5 }],
@@ -213,7 +221,8 @@ function promptText(content: unknown): string | null {
 function parseSince(s: string, now = Date.now()): number {
   const m = s.match(/^(\d+(?:\.\d+)?)\s*([mhdw])$/);
   if (m) return now - Number(m[1]) * { m: 60e3, h: 3600e3, d: 86400e3, w: WEEK_MS }[m[2] as "m" | "h" | "d" | "w"];
-  const t = Date.parse(s);
+  // A bare date is midnight here; Date.parse alone would take it as midnight UTC.
+  const t = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00` : s);
   if (Number.isFinite(t)) return t;
   throw new Error(`--since: expected 6h, 2d, 1w or a date, got "${s}"`);
 }
@@ -236,7 +245,7 @@ async function filesSince(root: string, sinceMs: number): Promise<string[]> {
 async function collectClaude(sinceMs: number, sessions: Map<string, SessionInfo>): Promise<Spend[]> {
   const out: Spend[] = [];
   const seen = new Set<string>(); // a message is logged once per content block
-  for (const path of await filesSince(join(HOME, ".claude", "projects"), sinceMs)) {
+  for (const path of await filesSince(join(claudeDir(), "projects"), sinceMs)) {
     const sub = basename(dirname(path)) === "subagents";
     let caller = "main";
     if (sub) {
@@ -323,7 +332,7 @@ async function collectClaude(sinceMs: number, sessions: Map<string, SessionInfo>
           sessions.set(`claude:${session}`, { ...info, provider: "codex", caller: "claude code (gateway)" });
         continue;
       }
-      const pr = claudePrice(model);
+      const pr = claudePrice(model, input + cacheWrite + cacheRead);
       const cost =
         (input * pr.input +
           (cacheWrite - write1h) * pr.input * 1.25 +
@@ -352,7 +361,9 @@ async function collectCodex(
   const plans = new Map<string, { plan: string; t: number }>(); // account → plan_type, latest by event time
   const seen = new Set<string>();
   // Prefer plain files if both encodings exist; only count each rollout once.
-  for (const path of (await filesSince(join(HOME, ".codex", "sessions"), sinceMs)).sort()) {
+  // Archiving a session moves its rollout; what it spent stays spent.
+  const paths = await Promise.all(["sessions", "archived_sessions"].map((d) => filesSince(join(codexDir(), d), sinceMs)));
+  for (const path of paths.flat().sort((a, b) => (basename(a) < basename(b) ? -1 : 1))) {
     const session = basename(path).replace(/\.jsonl(?:\.zst)?$/, "");
     if (seen.has(session)) continue;
     let text: string;
@@ -816,7 +827,7 @@ usage: ccburn [--since 6h|2d|1w|DATE] [--by project|model|caller] [--model NAME]
               [--top N] [--timeline] [--claude] [--codex] [--gemini] [--json] [--no-color]
 
   --since      window start (default: the start of each provider's current
-               weekly window, else the last 7 days)
+               weekly window, else the last 7 days); a bare DATE is local midnight
   --by         how to group the first table (default: project)
   --model      only calls whose model name contains NAME (e.g. fable): where
                a model-scoped cap like Fable's went, subagent calls included
@@ -872,7 +883,9 @@ async function main() {
   const now = Date.now();
   const explicit = values.since ? parseSince(values.since, now) : null;
   // Read a little more than a week so the window start can be found first.
-  const scanFrom = explicit ?? now - WEEK_MS - 86400e3;
+  // An explicit start gets a day's lead for Codex: the rise a report opens on also
+  // covers calls from before it.
+  const scanFrom = explicit === null ? now - WEEK_MS - 86400e3 : explicit - (want("codex") ? 86400e3 : 0);
   const sessions = new Map<string, SessionInfo>();
   const [claudeAll, codexData, meterHistory] = await Promise.all([
     want("claude") || want("codex") ? collectClaude(scanFrom, sessions) : Promise.resolve([]),
@@ -897,12 +910,15 @@ async function main() {
   const codexStarts = codexAccounts(codexData.readings).map((a) =>
     windowStart(codexData.readings.findLast((r) => r.account === a)?.resetsAt),
   );
-  const codexReset =
-    codexStarts.length > 1
-      ? codexStarts.reduce<number | null>((m, s) => (s !== null && (m === null || s < m) ? s : m), null)
-      : windowStart(codexData.readings.at(-1)?.resetsAt);
-  const claudeWeek = history.findLast((e) => e.claude?.weekly)?.claude?.weekly;
-  const claudeReset = windowStart(claudeWeek?.resets_at ?? claudeWeek?.resetsAt);
+  const earliest = (starts: (number | null)[]) =>
+    starts.reduce<number | null>((m, s) => (s !== null && (m === null || s < m) ? s : m), null);
+  const codexReset = codexStarts.length > 1 ? earliest(codexStarts) : windowStart(codexData.readings.at(-1)?.resetsAt);
+  // The same for Claude: the login and each gateway may be different accounts, and
+  // the transcripts don't say which one a call went to.
+  const claudeWeeks = new Map(
+    history.flatMap((e) => (e.claude?.weekly ? [[JSON.stringify(e.claude.route ?? null), e.claude.weekly] as const] : [])),
+  );
+  const claudeReset = earliest([...claudeWeeks.values()].map((w) => windowStart(w.resets_at ?? w.resetsAt)));
   const since = (reset: number | null): [number, string] =>
     explicit !== null ? [explicit, `--since ${values.since}`] : reset ? [reset, "weekly window"] : [now - WEEK_MS, "last 7 days"];
 
@@ -914,19 +930,17 @@ async function main() {
   }
   if (want("codex")) {
     const [from, why] = since(codexReset);
-    const spends = [...codexData.spends, ...claudeAll.filter((s) => s.provider === "codex")].filter((s) => s.t >= from);
-    const readings = codexData.readings.filter((r) => r.t >= from);
-    const accounts = codexAccounts(readings, spends);
+    const scanned = [...codexData.spends, ...claudeAll.filter((s) => s.provider === "codex")];
+    const spends = scanned.filter((s) => s.t >= from);
+    const accounts = codexAccounts(codexData.readings.filter((r) => r.t >= from), spends);
     // One meter per account: with several, each account's rises are split
     // over its own calls only, and calls with no account (gateway, old
-    // rollouts) can't be placed on either meter.
-    if (accounts.length > 1)
-      for (const a of accounts)
-        allocatePoints(
-          spends.filter((s) => s.account === a),
-          readings.filter((r) => r.account === a),
-        );
-    else allocatePoints(spends, readings);
+    // rollouts) can't be placed on either meter. Allocate over everything
+    // scanned, so a rise that spans the start is shared with the calls before it.
+    for (const a of accounts.length ? accounts : [""]) {
+      const on = (x: { account?: string }) => x.account === a || (accounts.length < 2 && !x.account);
+      allocatePoints(scanned.filter(on), codexData.readings.filter((r) => r.t >= scanFrom && on(r)));
+    }
     // Filter after allocating: points are split across every call in a window.
     const kept = spends.filter(ofModel);
     reports.push(
