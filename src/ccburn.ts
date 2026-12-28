@@ -883,16 +883,18 @@ async function main() {
   const now = Date.now();
   const explicit = values.since ? parseSince(values.since, now) : null;
   // Read a little more than a week so the window start can be found first.
-  // An explicit start gets a day's lead for Codex: the rise a report opens on also
-  // covers calls from before it.
-  const scanFrom = explicit === null ? now - WEEK_MS - 86400e3 : explicit - (want("codex") ? 86400e3 : 0);
+  // An explicit start gets a week's lead for Codex: the rise a report opens on also
+  // covers calls from before it, back to the last rise in the same weekly window.
+  const scanFrom = explicit === null ? now - WEEK_MS - 86400e3 : explicit - (want("codex") ? WEEK_MS : 0);
   const sessions = new Map<string, SessionInfo>();
   const [claudeAll, codexData, meterHistory] = await Promise.all([
     want("claude") || want("codex") ? collectClaude(scanFrom, sessions) : Promise.resolve([]),
     want("codex") ? collectCodex(scanFrom, sessions) : Promise.resolve({ spends: [], readings: [], plans: new Map() }),
     readHistory(want("gemini") ? scanFrom - WEEK_MS : scanFrom),
   ]);
-  const history = meterHistory.filter((e) => e.at >= scanFrom);
+  // Only this profile's Claude readings: another CLAUDE_CONFIG_DIR is another login.
+  const profile = process.env.CLAUDE_CONFIG_DIR || undefined;
+  const history = meterHistory.filter((e) => e.at >= scanFrom && (e.claude?.config_dir ?? e.claude?.configDir) === profile);
 
   resolveRepoProjects(sessions);
 

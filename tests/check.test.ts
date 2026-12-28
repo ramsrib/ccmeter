@@ -57,14 +57,16 @@ test.concurrent("a gateway's redirect to another host doesn't get the API key; o
     using other = serve(() => new Response(null, limits));
     using gateway = serve((r) => {
       const path = new URL(r.url).pathname;
-      if (path === "/moved/v1/messages") return new Response(null, { status: 308, headers: { location: "/v1/messages" } });
+      const next: Record<string, string> = { "/moved/v1/messages": "/twice/v1/messages", "/twice/v1/messages": "/v1/messages", "/round/v1/messages": "/round/v1/messages" };
+      if (next[path]) return new Response(null, { status: 308, headers: { location: next[path] } });
       return path === "/v1/messages" ? new Response(null, limits) : new Response(null, { status: 307, headers: { location: `${other.url}/v1/messages` } });
     });
     const check = (base: string) => tool("ccmeter", ["--claude", "--json"], { ANTHROPIC_BASE_URL: base, ANTHROPIC_API_KEY: "key" });
-    const [away, same] = await Promise.all([check(`${gateway.url}/away`), check(`${gateway.url}/moved`)]);
+    const [away, same, round] = await Promise.all(["away", "moved", "round"].map((p) => check(`${gateway.url}/${p}`)));
     expect(other.seen).toEqual([]);
-    expect(JSON.parse(away.out).claude.error).toContain("HTTP 307");
-    expect(JSON.parse(same.out).claude.weekly.pct).toBe(20);
+    expect(JSON.parse(round!.out).claude.error).toContain("HTTP 308"); // a loop ends
+    expect(JSON.parse(away!.out).claude.error).toContain("HTTP 307");
+    expect(JSON.parse(same!.out).claude.weekly.pct).toBe(20);
   }));
 
 test.concurrent("CODEX_HOME: the snapshot is that profile's", () =>

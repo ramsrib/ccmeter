@@ -494,8 +494,9 @@ async function getGatewayUsage(route: ClaudeRoute, loginToken?: string): Promise
   }
 
   // fetch drops Authorization when a redirect leaves the host, but not x-api-key,
-  // so redirects are followed by hand: once, and only to the same host (http to
-  // https). Any other, such as a sign-in page, is reported as the HTTP status it is.
+  // so redirects are followed by hand, and only on the same host (or from its http
+  // to its https). Any other, such as a sign-in page, is reported as the HTTP status it is.
+  const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
   const probe = (url: string): Promise<Response> =>
     fetch(url, {
       method: "POST",
@@ -511,14 +512,18 @@ async function getGatewayUsage(route: ClaudeRoute, loginToken?: string): Promise
         max_tokens: 1,
         messages: [{ role: "user", content: "quota" }],
       }),
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      signal,
     });
   let res: Response;
   try {
-    const url = `${route.baseUrl}/v1/messages`;
+    let url = `${route.baseUrl}/v1/messages`;
     res = await probe(url);
-    const to = [307, 308].includes(res.status) ? new URL(res.headers.get("location") ?? "", url) : null;
-    if (to?.host === host && (to.protocol === "https:" || url.startsWith("http:"))) res = await probe(to.href);
+    for (let hop = 0; hop < 5 && [307, 308].includes(res.status); hop++) {
+      const to = new URL(res.headers.get("location") ?? "", url);
+      if (to.host !== host || (to.protocol !== "https:" && url.startsWith("https:"))) break;
+      url = to.href;
+      res = await probe(url);
+    }
   } catch (e) {
     return { ok: false, error: `${host}: request failed: ${(e as Error).message}`, route: routeInfo };
   }
@@ -1514,6 +1519,7 @@ async function main() {
     at: Date.now(),
     claude: claude?.ok
       ? {
+          configDir: process.env.CLAUDE_CONFIG_DIR || undefined,
           route: claude.route,
           plan: claude.plan,
           fiveHour: claude.fiveHour,

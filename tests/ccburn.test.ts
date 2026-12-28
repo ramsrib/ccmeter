@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DAY, HOUR, iso, lines, sandbox, type Sandbox } from "./sandbox.ts";
 
@@ -56,7 +57,7 @@ test.concurrent("--since with a bare date starts at local midnight", () =>
 
 test.concurrent("a Codex rise that spans --since is shared with the calls before it", () =>
   sandbox(async ({ put, tool }) => {
-    await put(".codex/sessions/r.jsonl", rollout("gpt-6.1-sol", [[now - 5 * HOUR, 20], [now - 4 * HOUR, 20], [now - HOUR, 22]]));
+    await put(".codex/sessions/r.jsonl", rollout("gpt-6.1-sol", [[now - 60 * HOUR, 20], [now - 50 * HOUR, 20], [now - HOUR, 22]]));
     const { codex } = await report(tool, ["--codex", "--since", "2h"]);
     expect([codex.total.calls, codex.total.points]).toEqual([1, 1]);
   }));
@@ -81,4 +82,26 @@ test.concurrent("Claude's week starts at the earliest of the login's and each ga
     ));
     const { claude } = await report(tool, ["--claude"]);
     expect([claude.since_ms, claude.since_why]).toEqual([login - 7 * DAY, "weekly window"]);
+  }));
+
+test.concurrent("Claude's week is that of the profile reported on, as ccmeter recorded it", () =>
+  sandbox(async ({ home, put, tool }) => {
+    const other = join(home, "other");
+    const resets: Record<string, number> = { default: now + 6 * DAY, other: now + DAY };
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (r) =>
+      Response.json({ seven_day: { utilization: 20, resets_at: iso(resets[r.headers.get("authorization")!.slice(7)]!) } }) });
+    try {
+      for (const [dir, accessToken] of [["other", "other"], [".claude", "default"]] as const) {
+        await put(`${dir}/.credentials.json`, JSON.stringify({ claudeAiOauth: { accessToken } }));
+        const env: Record<string, string> = { CCMETER_CLAUDE_USAGE_URL: server.url.href };
+        expect((await tool("ccmeter", ["--claude", "--check"], dir === "other" ? { ...env, CLAUDE_CONFIG_DIR: other } : env)).code).toBe(0);
+      }
+      const since = async (env = {}) => (await report(tool, ["--claude"], env)).claude.since_ms;
+      expect(await since({ CLAUDE_CONFIG_DIR: other })).toBe(resets.other! - 7 * DAY);
+      expect(await since()).toBe(resets.default! - 7 * DAY);
+      const rows = (await readFile(join(home, "state/ccmeter/history.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+      expect(rows.map((r) => Object.keys(r.claude).sort().join(" "))).toEqual(["config_dir weekly", "weekly"]);
+    } finally {
+      server.stop(true);
+    }
   }));
