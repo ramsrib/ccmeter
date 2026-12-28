@@ -220,7 +220,9 @@ isn't known. Without a provider flag, Gemini counts
 only where `agy` is installed.
 
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed in all three tools: they read that
-profile's login, sessions and settings instead of `~/.claude` and `~/.codex`.
+profile's login, sessions and settings instead of `~/.claude` and `~/.codex`. A Claude
+reading taken under `CLAUDE_CONFIG_DIR` is kept in the history with that path as
+`config_dir`, and `ccburn` uses only the readings of the profile it reports on.
 
 ## ctxmeter — context-window usage
 
@@ -259,13 +261,16 @@ next reply there is no such message yet, so usage is indeterminate.
 
 The window size appears nowhere in the transcript, so it comes from the model the
 session recorded: 1M for the ones Claude Code runs that way by default (Fable, Opus 4.7
-and later, Sonnet 5 and later, Haiku 5.5; not with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`),
+and later, Sonnet 5 and later, Haiku 5.5; not with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`
+in the environment or a settings file),
 and for the others 200k, or 1M when the configured model is that one with a `[1m]`
 suffix. It self-corrects when observed usage exceeds it. Override with `--limit` or
 `CTXMETER_LIMIT`.
 
 Exit status: `0` normal, `1` at/above `--threshold`, `2` usage indeterminate —
-so a guard that cannot read usage fails closed rather than reading as idle.
+so a guard that cannot read usage fails closed rather than reading as idle. With
+`--all --threshold`, `1` when any session is at it, else `2` when one is indeterminate
+(named on stderr); a session with no reply yet doesn't count.
 
 ## ccburn — where the usage went
 
