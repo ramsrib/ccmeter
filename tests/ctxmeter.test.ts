@@ -37,6 +37,25 @@ test.concurrent("the window is the recorded model's; [1m] counts for the model i
     expect(await limits({}, join(home, "repo"))).toEqual([1000, 1000, 1000, 1000, 1000, 200, 200, 200]);
   }));
 
+test.concurrent("settings are the session's project's, wherever ctxmeter runs", () =>
+  sandbox(async ({ home, put, tool }) => {
+    // A session started in `start` that has moved to `at` since; 170k of 200k is 85%.
+    const session = (id: string, start: string, at = start) =>
+      put(`.claude/projects/${join(home, start).replace(/[^a-zA-Z0-9]/g, "-")}/${id}.jsonl`, lines({ ...reply("claude-opus-5-6", 170_000), cwd: join(home, at) }));
+    const off = '{"env":{"CLAUDE_CODE_DISABLE_1M_CONTEXT":"1"}}';
+    await put("shared/.claude/settings.json", off);
+    await put("main/.claude/settings.local.json", off);
+    await put("main/.git/HEAD", "");
+    await put("main/sub/x", "");
+    await put("tree/.git", `gitdir: ${join(home, "main/.git/worktrees/tree")}\n`);
+    await put("plain/x", "");
+    await Promise.all([session("shared", "shared", "shared/deep/er"), session("sub", "main/sub"), session("tree", "tree"), session("plain", "plain")]);
+    const code = async (cwd: string, ...args: string[]) => (await tool("ctxmeter", [...args, "--threshold", "80"], {}, join(home, cwd))).code;
+    for (const cwd of ["plain", "shared", "main/sub"])
+      expect(await Promise.all(["shared", "sub", "tree", "plain"].map((id) => code(cwd, "--session", id)))).toEqual([1, 1, 1, 0]);
+    expect(await code("plain", "--all")).toBe(1);
+  }));
+
 test.concurrent("after a compaction, usage is unknown until the next reply", () =>
   sandbox(async ({ put, tool }) => {
     const boundary = { type: "system", subtype: "compact_boundary", compactMetadata: { preTokens: 190_000, postTokens: 9_000 } };

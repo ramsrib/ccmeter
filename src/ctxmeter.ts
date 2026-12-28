@@ -22,7 +22,7 @@ import { VERSION } from "./lib/version.ts";
 import { parseArgs } from "node:util";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { open, readFile, stat } from "node:fs/promises";
 import { claudeDir } from "./lib/dirs.ts";
 import { jsonlOneLevel } from "./lib/walk.ts";
@@ -57,13 +57,51 @@ function sessionId(transcript: string): string {
   return (transcript.split("/").pop() ?? "").replace(/\.jsonl$/, "");
 }
 
-/** A value from Claude Code's settings files, by its precedence: project local, project, user. */
-function setting(pick: (settings: any) => unknown): string | undefined {
-  for (const p of [
-    join(process.cwd(), ".claude", "settings.local.json"),
-    join(process.cwd(), ".claude", "settings.json"),
+/** Claude Code's name for a directory under projects/. */
+const slugOf = (dir: string) => dir.replace(/[^a-zA-Z0-9]/g, "-");
+
+/**
+ * The directory a session was started in, whose settings it runs with: the parent of
+ * the last recorded cwd (the session may have moved since) that its transcript's
+ * folder is named after.
+ */
+function projectDir(transcript: string, cwd: string): string {
+  const slug = basename(dirname(transcript));
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    if (slugOf(dir) === slug) return dir;
+    if (dir === dirname(dir)) return cwd;
+  }
+}
+
+/** The repository `dir` is in, by its main checkout, where Claude Code keeps the local settings. */
+function mainCheckout(dir: string): string | undefined {
+  for (; ; dir = dirname(dir)) {
+    const git = join(dir, ".git");
+    if (existsSync(git)) {
+      try {
+        return readFileSync(git, "utf8").match(/^gitdir: (.*)\/\.git\/worktrees\//)?.[1] ?? dir;
+      } catch {
+        return dir; // a directory: not a worktree
+      }
+    }
+    if (dir === dirname(dir)) return undefined;
+  }
+}
+
+/** The settings files of a session started in `project`, by precedence: local, project, user. */
+function settingsFiles(project: string): string[] {
+  const root = mainCheckout(project);
+  return [
+    ...(root && root !== homedir() ? [join(root, ".claude", "settings.local.json")] : []),
+    join(project, ".claude", "settings.local.json"),
+    join(project, ".claude", "settings.json"),
     join(claudeDir(), "settings.json"),
-  ]) {
+  ];
+}
+
+/** The first value `pick` finds in the settings files. */
+function setting(files: string[], pick: (settings: any) => unknown): string | undefined {
+  for (const p of files) {
     if (!existsSync(p)) continue;
     try {
       const value = pick(JSON.parse(readFileSync(p, "utf8")));
@@ -79,17 +117,18 @@ function setting(pick: (settings: any) => unknown): string | undefined {
 // suffix (https://code.claude.com/docs/en/model-config, "Extended context", 2026-12-28).
 const LARGE_SINCE: Record<string, number> = { fable: 0, opus: 407, sonnet: 500, haiku: 505 };
 
-/** The context window of a session that recorded `model`. */
-function windowOf(model: string | undefined): number {
+/** The context window of a session that recorded `model` and was started in `project`. */
+function windowOf(model: string | undefined, project: string): number {
+  const files = settingsFiles(project);
   // Claude Code puts a settings file's `env` over the shell's; a plain terminal has only the file.
-  const off = setting((s) => s.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT) ?? process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+  const off = setting(files, (s) => s.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT) ?? process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
   if (/^(1|true|yes|on)$/i.test(off ?? "")) return SMALL_WINDOW;
   // "claude-opus-4-8" is 408; the date in "claude-sonnet-4-20250514" is no minor version.
   const m = model?.match(/claude-(fable|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?!\d)/);
   const version = m ? Number(m[2]) * 100 + Number(m[3] ?? 0) : 0;
   if (m && version >= LARGE_SINCE[m[1]!]!) return LARGE_WINDOW;
   // The suffix is on the configured model, which counts only when it is the one recorded here.
-  const configured = setting((s) => s.model);
+  const configured = setting(files, (s) => s.model);
   const family = configured?.match(/fable|opus|sonnet|haiku/)?.[0];
   return configured?.includes("[1m]") && (!m || !family || family === m[1]) ? LARGE_WINDOW : SMALL_WINDOW;
 }
@@ -136,7 +175,7 @@ async function findTranscript(): Promise<{ path: string; how: Ctx["resolvedBy"] 
   const transcripts = await allTranscripts();
   const home = homedir();
   for (let dir = process.cwd(); ; dir = dirname(dir)) {
-    const prefix = join(PROJECTS, dir.replace(/[^a-zA-Z0-9]/g, "-")) + "/";
+    const prefix = join(PROJECTS, slugOf(dir)) + "/";
     const newest = transcripts.find((t) => t.path.startsWith(prefix));
     if (newest) return { path: newest.path, how: "guess" };
     if (dir === home || dir === dirname(dir)) break;
@@ -216,7 +255,7 @@ function scan(text: string, transcript: string, limitOverride?: number): Ctx {
     const usedWithOutput = used + (u.output_tokens ?? 0);
 
     // A window we thought was 200k but that holds >200k was always the big one.
-    let limit = limitOverride ?? windowOf(model);
+    let limit = limitOverride ?? windowOf(model, rec.cwd ? projectDir(transcript, rec.cwd) : process.cwd());
     const inferredLimit = !limitOverride && usedWithOutput > limit;
     if (inferredLimit) limit = LARGE_WINDOW;
 
