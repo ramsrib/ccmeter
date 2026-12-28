@@ -22,7 +22,7 @@ export interface HistoryWindow {
 export interface HistoryEntry {
   at: number; // epoch ms of the reading
   claude?: {
-    configDir?: string; // the CLAUDE_CONFIG_DIR it was read under, absolute; absent: ~/.claude
+    configDir?: string; // the login it was read with (claudeProfile); absent: the default one
     config_dir?: string;
     route?: { baseUrl: string; auth: string }; // absent: the Keychain login
     plan?: string;

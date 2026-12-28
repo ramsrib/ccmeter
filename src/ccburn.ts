@@ -892,7 +892,7 @@ async function main() {
     want("codex") ? collectCodex(scanFrom, sessions) : Promise.resolve({ spends: [], readings: [], plans: new Map() }),
     readHistory(want("gemini") ? scanFrom - WEEK_MS : scanFrom),
   ]);
-  // Only this profile's Claude readings: another CLAUDE_CONFIG_DIR is another login.
+  // Only this login's Claude readings.
   const profile = claudeProfile();
   const history = meterHistory.filter((e) => e.at >= scanFrom && (e.claude?.config_dir ?? e.claude?.configDir) === profile);
 

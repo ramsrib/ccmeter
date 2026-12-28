@@ -104,6 +104,30 @@ esac
     expect(await Promise.all([pct(), pct({ CLAUDE_CONFIG_DIR: other })])).toEqual([20, 95]);
   }));
 
+test.concurrent("a relative CLAUDE_CONFIG_DIR: Claude Code's CLI gets it as written, and its \"signed out\" is no answer", () =>
+  sandbox(async ({ home, put, tool }) => {
+    const reply = (id: string, response: object) => `echo '${JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: id, response } })}'`;
+    // Signed in for "profile" while $HOME/keychain exists, as with a Keychain login; signed out otherwise.
+    await put("bin/claude", `#!/bin/sh
+read -r line
+if [ "$CLAUDE_CONFIG_DIR" = profile ] && [ -f "$HOME/keychain" ]; then
+  ${reply("ccmeter-usage", { subscription_type: "max", rate_limits_available: true, rate_limits: usage(30) })}
+else
+  ${reply("ccmeter-initialize", { account: { tokenSource: "none" } })}
+fi
+`, 0o755);
+    await put("bin/codex", "#!/bin/sh\nsleep 0.5\n", 0o755); // time for the CLI to answer first
+    await put("a/profile/.credentials.json", login("t"));
+    using throttled = serve(() => new Response(null, { status: 429 }));
+    using working = serve(() => Response.json(usage(20)));
+    const read = async (url: string) =>
+      JSON.parse((await tool("ccmeter", ["--claude", "--codex", "--json"], { CLAUDE_CONFIG_DIR: "profile", CCMETER_CLAUDE_USAGE_URL: url }, join(home, "a"))).out).claude;
+    expect(await read(working.url)).toMatchObject({ ok: true, via: "api", weekly: { pct: 20 } });
+    expect(await read(throttled.url)).toMatchObject({ ok: false, error: "HTTP 429" });
+    await put("keychain", "");
+    expect(await read(throttled.url)).toMatchObject({ ok: true, via: "cli", weekly: { pct: 30 } });
+  }));
+
 test.concurrent("a Keychain read nobody approves is given up in the background, and the file stands in", () =>
   sandbox(async ({ put, tool }) => {
     await put("bin/security", "#!/bin/sh\nexec sleep 20\n", 0o755);

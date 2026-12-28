@@ -364,10 +364,11 @@ function signedOut(account: any): boolean {
  * `get_usage` is marked experimental by Anthropic, hence the direct read behind it.
  */
 function getClaudeCli(direct: boolean): { answer: Promise<ClaudeUsage | null>; stop: () => void } {
-  // The CLI runs in an empty folder, where a relative CLAUDE_CONFIG_DIR is another (signed
-  // out) profile; made absolute, it would name another Keychain entry. The direct read has it.
-  const relative = !isAbsolute(process.env.CLAUDE_CONFIG_DIR || "/");
-  if (process.env.CCMETER_CLAUDE_CLI === "0" || relative) return { answer: Promise.resolve(null), stop: () => {} };
+  // A relative CLAUDE_CONFIG_DIR is passed on as written, which names its Keychain login. One
+  // kept in a file is out of sight from the empty folder the CLI runs in, so there "signed
+  // out" is no answer.
+  const seesFiles = isAbsolute(process.env.CLAUDE_CONFIG_DIR || "/");
+  if (process.env.CCMETER_CLAUDE_CLI === "0") return { answer: Promise.resolve(null), stop: () => {} };
   let stop = () => {};
   const answer = new Promise<ClaudeUsage | null>((resolve) => {
     const env: NodeJS.ProcessEnv = { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "false" };
@@ -394,7 +395,7 @@ function getClaudeCli(direct: boolean): { answer: Promise<ClaudeUsage | null>; s
         const u = claudeUsageFromPayload(usage.rate_limits, usage.subscription_type ?? account?.subscriptionType ?? undefined);
         if (u.fiveHour || u.weekly) return resolve({ ...u, via: "cli" });
       }
-      if (accountSeen && signedOut(account)) return resolve({ ok: false, error: NOT_LOGGED_IN, via: "cli" });
+      if (accountSeen && signedOut(account) && seesFiles) return resolve({ ok: false, error: NOT_LOGGED_IN, via: "cli" });
       resolve(null);
     };
     stop = finish;
