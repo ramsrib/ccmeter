@@ -17,7 +17,9 @@ dir="$(cd "$(dirname "$self")/.." && pwd)"
 script="$dir/src/ctxmeter.ts"
 
 if command -v bun >/dev/null 2>&1; then
-  exec bun "$script" "$@"
+  # bun loads .env and bunfig.toml from the current directory. These tools run inside
+  # any repo, and that repo must not pick the account, receive its token or run code.
+  exec bun --env-file=/dev/null --config=/dev/null "$script" "$@"
 elif command -v node >/dev/null 2>&1; then
   exec node "$script" "$@"
 fi

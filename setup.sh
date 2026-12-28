@@ -14,8 +14,11 @@ if command -v bun >/dev/null 2>&1; then
   echo "  ✓ bun $(bun --version) (preferred runtime)"
 elif command -v node >/dev/null 2>&1; then
   echo "  ✓ node $(node --version) — bun not found, will use node"
-else
-  echo "  ! neither bun nor node on PATH — nothing will run" >&2
+fi
+# The shim itself is the test: it also catches a node too old to run TypeScript.
+if ! sh "$REPO_DIR/bin/ccmeter" --version >/dev/null 2>&1; then
+  echo "  ! needs bun, or node >= 22.18, on PATH — nothing was linked" >&2
+  exit 1
 fi
 
 mkdir -p "$BIN_DIR"
