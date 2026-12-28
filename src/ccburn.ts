@@ -34,7 +34,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { readAntigravity, type AntigravityUsage } from "./lib/antigravity.ts";
-import { claudeDir, codexDir } from "./lib/dirs.ts";
+import { claudeDir, claudeProfile, codexDir } from "./lib/dirs.ts";
 import { readHistory, type HistoryEntry } from "./lib/history.ts";
 import { stringifyJson } from "./lib/json.ts";
 import { codexPlanLabel, colorEnabled, makeStyle, type Style } from "./lib/format.ts";
@@ -893,7 +893,7 @@ async function main() {
     readHistory(want("gemini") ? scanFrom - WEEK_MS : scanFrom),
   ]);
   // Only this profile's Claude readings: another CLAUDE_CONFIG_DIR is another login.
-  const profile = process.env.CLAUDE_CONFIG_DIR || undefined;
+  const profile = claudeProfile();
   const history = meterHistory.filter((e) => e.at >= scanFrom && (e.claude?.config_dir ?? e.claude?.configDir) === profile);
 
   resolveRepoProjects(sessions);

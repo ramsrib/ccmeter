@@ -38,9 +38,9 @@ import { randomBytes } from "node:crypto";
 import { createConnection } from "node:net";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { claudeRouteFromEnv, keychainWouldPrompt, loadAgyToken, loadClaudeCreds, routeAuth, type ClaudeRoute } from "./lib/creds.ts";
-import { codexDir } from "./lib/dirs.ts";
+import { claudeProfile, codexDir } from "./lib/dirs.ts";
 import { appendHistory } from "./lib/history.ts";
 import { stringifyJson } from "./lib/json.ts";
 import { jsonlRecursive, readJsonl } from "./lib/walk.ts";
@@ -364,7 +364,10 @@ function signedOut(account: any): boolean {
  * `get_usage` is marked experimental by Anthropic, hence the direct read behind it.
  */
 function getClaudeCli(direct: boolean): { answer: Promise<ClaudeUsage | null>; stop: () => void } {
-  if (process.env.CCMETER_CLAUDE_CLI === "0") return { answer: Promise.resolve(null), stop: () => {} };
+  // The CLI runs in an empty folder, where a relative CLAUDE_CONFIG_DIR is another (signed
+  // out) profile; made absolute, it would name another Keychain entry. The direct read has it.
+  const relative = !isAbsolute(process.env.CLAUDE_CONFIG_DIR || "/");
+  if (process.env.CCMETER_CLAUDE_CLI === "0" || relative) return { answer: Promise.resolve(null), stop: () => {} };
   let stop = () => {};
   const answer = new Promise<ClaudeUsage | null>((resolve) => {
     const env: NodeJS.ProcessEnv = { ...process.env, ENABLE_CLAUDEAI_MCP_SERVERS: "false" };
@@ -1519,7 +1522,7 @@ async function main() {
     at: Date.now(),
     claude: claude?.ok
       ? {
-          configDir: process.env.CLAUDE_CONFIG_DIR || undefined,
+          configDir: claudeProfile(),
           route: claude.route,
           plan: claude.plan,
           fiveHour: claude.fiveHour,

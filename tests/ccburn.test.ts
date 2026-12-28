@@ -84,6 +84,34 @@ test.concurrent("Claude's week starts at the earliest of the login's and each ga
     expect([claude.since_ms, claude.since_why]).toEqual([login - 7 * DAY, "weekly window"]);
   }));
 
+test.concurrent("a relative CLAUDE_CONFIG_DIR is a different profile in each directory", () =>
+  sandbox(async ({ home, put, tool }) => {
+    const reset: Record<string, number> = { a: now + 6 * DAY, b: now + DAY };
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (r) =>
+      Response.json({ seven_day: { utilization: 20, resets_at: iso(reset[r.headers.get("authorization")!.slice(7)]!) } }) });
+    try {
+      // Started elsewhere, the CLI sees a signed-out profile; its answer must not stand.
+      await put("bin/claude", `#!/bin/sh
+[ -f "$CLAUDE_CONFIG_DIR/.credentials.json" ] && exit 1
+read -r line
+echo '${JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "ccmeter-initialize", response: { account: { tokenSource: "none" } } } })}'
+`, 0o755);
+      await put("bin/codex", "#!/bin/sh\nsleep 0.5\n", 0o755);
+      const env = { CLAUDE_CONFIG_DIR: "profile", CCMETER_CLAUDE_USAGE_URL: server.url.href };
+      for (const dir of ["a", "b"]) {
+        await put(`${dir}/profile/.credentials.json`, JSON.stringify({ claudeAiOauth: { accessToken: dir } }));
+        const { out } = await tool("ccmeter", ["--claude", "--codex", "--json"], env, join(home, dir));
+        expect(JSON.parse(out).claude.via).toBe("api");
+      }
+      for (const dir of ["a", "b"]) {
+        const { out } = await tool("ccburn", ["--claude", "--json"], env, join(home, dir));
+        expect(JSON.parse(out).claude.since_ms).toBe(reset[dir]! - 7 * DAY);
+      }
+    } finally {
+      server.stop(true);
+    }
+  }));
+
 test.concurrent("Claude's week is that of the profile reported on, as ccmeter recorded it", () =>
   sandbox(async ({ home, put, tool }) => {
     const other = join(home, "other");
