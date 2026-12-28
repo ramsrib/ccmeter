@@ -3,6 +3,7 @@
 //
 //   Claude Code : macOS Keychain ("Claude Code-credentials"), else
 //                 ~/.claude/.credentials.json  (Linux keeps it in the file).
+//                 CLAUDE_CONFIG_DIR moves both, as it does for Claude Code.
 //   Codex       : ~/.codex/auth.json           (access token + JWT id_token).
 //   Antigravity : macOS Keychain, service "gemini", account "antigravity", as
 //   (agy)         go-keyring stores it: "go-keyring-base64:" + base64 JSON
@@ -11,12 +12,19 @@
 //                 (plain JSON). AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true uses only the file.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { claudeDir, codexDir } from "./dirs.ts";
 
 const run = promisify(execFile);
+
+// A Keychain item can ask for approval even when the Keychain is unlocked, and a
+// background run has nobody to answer, so there a read is given up and the files
+// stand in. At a terminal it waits for the person. The variable is for tests.
+const KEYCHAIN_TIMEOUT_MS = process.stdin.isTTY ? 0 : Number(process.env.CCMETER_KEYCHAIN_TIMEOUT_MS) || 5_000;
 
 /**
  * Run a command for its stdout, or null if it fails. execFile (not exec) — the
@@ -27,7 +35,7 @@ const run = promisify(execFile);
 async function stdoutOf(cmd: string, args: string[]): Promise<string | null> {
   try {
     // dump-keychain can exceed node's 1MB default buffer on a full keychain.
-    const { stdout } = await run(cmd, args, { maxBuffer: 64 * 1024 * 1024 });
+    const { stdout } = await run(cmd, args, { maxBuffer: 64 * 1024 * 1024, timeout: KEYCHAIN_TIMEOUT_MS });
     return stdout;
   } catch {
     return null;
@@ -57,9 +65,15 @@ export function keychainWouldPrompt(): Promise<boolean> {
   })());
 }
 
-const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
-const CLAUDE_CREDS_FILE = join(homedir(), ".claude", ".credentials.json");
-const CODEX_AUTH_FILE = join(homedir(), ".codex", "auth.json");
+// Each CLAUDE_CONFIG_DIR has a login of its own, under a service name that ends in
+// a hash of the path (seen in claude 2.1.x's own `security` calls, 2026-12-28).
+const CLAUDE_KEYCHAIN_SERVICE =
+  "Claude Code-credentials" +
+  (process.env.CLAUDE_CONFIG_DIR
+    ? `-${createHash("sha256").update(process.env.CLAUDE_CONFIG_DIR).digest("hex").slice(0, 8)}`
+    : "");
+const CLAUDE_CREDS_FILE = join(claudeDir(), ".credentials.json");
+const CODEX_AUTH_FILE = join(codexDir(), "auth.json");
 
 export interface ClaudeCreds {
   token: string;
@@ -74,12 +88,12 @@ export interface ClaudeCreds {
  * credentials file. Returns null if neither yields a token.
  */
 /**
- * Every generic-password item whose service is the Claude Code credentials
- * service or a suffixed variant of it ("Claude Code-credentials-3f232086").
+ * Every generic-password item under this config directory's service name. A
+ * name with another suffix is another directory's login, usually another account.
  *
  * The service name alone does NOT identify the live entry: Claude Code leaves
- * token-less stubs behind (an `acct=unknown` item, and one per service variant)
- * whose `accessToken` is the empty string. `find-generic-password -s <svc>`
+ * token-less stubs behind (an `acct=unknown` item) whose `accessToken` is the
+ * empty string. `find-generic-password -s <svc>`
  * returns only the *first* match, so looking up by service can hand back a stub
  * and make a perfectly good login look like a logged-out one. Enumerate instead,
  * then fetch each candidate by (service, account) and keep the ones with tokens.
@@ -92,7 +106,7 @@ async function claudeKeychainItems(): Promise<{ service: string; account: string
   // dump-keychain prints one attribute block per item, each starting with `keychain: "…"`.
   for (const block of dump.split(/^keychain: /m)) {
     const service = block.match(/"svce"<blob>="([^"]*)"/)?.[1];
-    if (!service?.startsWith(CLAUDE_KEYCHAIN_SERVICE)) continue;
+    if (service !== CLAUDE_KEYCHAIN_SERVICE) continue;
     items.push({ service, account: block.match(/"acct"<blob>="([^"]*)"/)?.[1] ?? "" });
   }
   return items;

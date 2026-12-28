@@ -40,6 +40,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { claudeRouteFromEnv, keychainWouldPrompt, loadAgyToken, loadClaudeCreds, routeAuth, type ClaudeRoute } from "./lib/creds.ts";
+import { codexDir } from "./lib/dirs.ts";
 import { appendHistory } from "./lib/history.ts";
 import { stringifyJson } from "./lib/json.ts";
 import { jsonlRecursive, readJsonl } from "./lib/walk.ts";
@@ -267,6 +268,9 @@ async function getOAuthUsage(
   if (!res.ok) return { ok: false, error: `HTTP ${res.status}`, plan: plan };
 
   const out = claudeUsageFromPayload((await res.json()) as any, plan);
+  // A reply that says nothing about usage is no reading: --check would call it fine.
+  if (!out.fiveHour && !out.weekly && !out.scoped?.length && !out.credits)
+    return { ok: false, error: "the usage endpoint reported no usage windows", plan: plan };
   if (route) out.route = { baseUrl: route.baseUrl, auth: routeAuth(route) };
   return out;
 }
@@ -489,10 +493,13 @@ async function getGatewayUsage(route: ClaudeRoute, loginToken?: string): Promise
     auth["anthropic-beta"] = "oauth-2025-04-20";
   }
 
-  let res: Response;
-  try {
-    res = await fetch(`${route.baseUrl}/v1/messages`, {
+  // fetch drops Authorization when a redirect leaves the host, but not x-api-key,
+  // so redirects are followed by hand: once, and only to the same host (http to
+  // https). Any other, such as a sign-in page, is reported as the HTTP status it is.
+  const probe = (url: string): Promise<Response> =>
+    fetch(url, {
       method: "POST",
+      redirect: "manual",
       headers: {
         ...auth,
         "anthropic-version": "2023-06-01",
@@ -506,6 +513,12 @@ async function getGatewayUsage(route: ClaudeRoute, loginToken?: string): Promise
       }),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
+  let res: Response;
+  try {
+    const url = `${route.baseUrl}/v1/messages`;
+    res = await probe(url);
+    const to = [307, 308].includes(res.status) ? new URL(res.headers.get("location") ?? "", url) : null;
+    if (to?.host === host && (to.protocol === "https:" || url.startsWith("http:"))) res = await probe(to.href);
   } catch (e) {
     return { ok: false, error: `${host}: request failed: ${(e as Error).message}`, route: routeInfo };
   }
@@ -610,7 +623,7 @@ function codexResetCredits(raw: any): CodexResetCredits | undefined {
   return { availableCount: raw.availableCount, credits };
 }
 
-const CODEX_DAEMON_SOCKET = join(homedir(), ".codex", "app-server-control", "app-server-control.sock");
+const CODEX_DAEMON_SOCKET = join(codexDir(), "app-server-control", "app-server-control.sock");
 // A running daemon answers initialize in ~1 ms; the read itself is OpenAI's round trip.
 const CODEX_DAEMON_TIMEOUT_MS = 5_000;
 
@@ -803,7 +816,7 @@ function findRateLimits(o: any): any {
 }
 
 async function getCodexSnapshot(): Promise<CodexUsage> {
-  const base = join(homedir(), ".codex", "sessions");
+  const base = join(codexDir(), "sessions");
   if (!existsSync(base)) return { ok: false, error: "no Codex sessions — run codex once" };
 
   // Newest rollout files first; the latest snapshot lives in the freshest one.
@@ -1327,6 +1340,11 @@ function renderClaude(style: Style, u: ClaudeUsage): string[] {
   return lines;
 }
 
+/** Whether a snapshot's window has reset since it was taken: its percentage says nothing about now. */
+function lapsed(u: CodexUsage, w: UsageWindow | undefined): boolean {
+  return !u.live && typeof w?.resetsAt === "number" && w.resetsAt <= Date.now();
+}
+
 function renderCodex(style: Style, u: CodexUsage): string[] {
   if (!u.ok)
     return [providerHeader(style, "Codex", codexPlanLabel(u.plan), ""), `  ${style.red(u.error ?? "unavailable")}`];
@@ -1336,8 +1354,12 @@ function renderCodex(style: Style, u: CodexUsage): string[] {
   // (see getCodexUsage), a permanent "5h —" row is noise that reads like a bug in
   // ccmeter rather than an absence upstream. It returns on its own when OpenAI
   // restores the cap.
-  if (u.fiveHour) lines.push(windowRow(style, "5h", u.fiveHour));
-  if (u.weekly) lines.push(windowRow(style, "weekly", u.weekly));
+  const row = (label: string, w: UsageWindow) =>
+    lapsed(u, w)
+      ? windowRow(style, label, { ...w, resetsAt: null }, "has reset since this snapshot")
+      : windowRow(style, label, w);
+  if (u.fiveHour) lines.push(row("5h", u.fiveHour));
+  if (u.weekly) lines.push(row("weekly", u.weekly));
   if (!u.fiveHour && !u.weekly)
     lines.push(`  ${style.dim("no windows reported — run codex once")}`);
   const resets = resetCreditRow(style, u.resetCredits);
@@ -1402,8 +1424,9 @@ usage: ccmeter [--claude] [--codex] [--gemini] [--json | --check [--at N]]
   --check      one line and an exit code: 0 every window under --at (default 85),
                2 at least one at or over it (Claude 5h, weekly, scoped caps such as
                Fable; Codex 5h, weekly; Gemini's windows), 3 a provider could not be
-               read (Gemini counts only where agy is installed); only the
-               picked providers count
+               read, or its last Codex snapshot has a window that reset since
+               (Gemini counts only where agy is installed); only the picked
+               providers count
   --direct     meter your claude.ai login, ignoring ANTHROPIC_* overrides
   --no-color   disable ANSI color
   -h, --help   show this help
@@ -1510,7 +1533,9 @@ async function main() {
     if (!Number.isFinite(at)) throw new Error(`--at wants a number, got ${values.at}`);
     const tight: string[] = [];
     const see = (name: string, w?: UsageWindow) => {
-      if (w && w.pct >= at) tight.push(`${name} ${Math.floor(w.pct)}%`);
+      // Percentages worked out from a fraction can land a hair under: 1 - 0.55 is 44.99999999999999%.
+      const used = w && Math.round(w.pct * 1e6) / 1e6;
+      if (used !== undefined && used >= at) tight.push(`${name} ${Math.floor(used)}%`);
     };
     if (claude?.ok) {
       see("claude 5h", claude.fiveHour);
@@ -1518,17 +1543,19 @@ async function main() {
       for (const s of claude.scoped ?? []) see(`claude ${s.label}`, s.window);
     }
     if (codex?.ok) {
-      see("codex 5h", codex.fiveHour);
-      see("codex weekly", codex.weekly);
+      if (!lapsed(codex, codex.fiveHour)) see("codex 5h", codex.fiveHour);
+      if (!lapsed(codex, codex.weekly)) see("codex weekly", codex.weekly);
     }
     for (const g of gemini?.groups ?? []) {
       const name = /^gemini/i.test(g.name) ? "gemini" : `gemini ${g.name}`;
       see(`${name} 5h`, g.fiveHour);
       see(`${name} weekly`, g.weekly);
     }
+    const codexKnown =
+      codex?.ok && (codex.fiveHour || codex.weekly) && !lapsed(codex, codex.fiveHour) && !lapsed(codex, codex.weekly);
     const unreadable = [
       claude && !claude.ok && "claude",
-      codex && !codex.ok && "codex",
+      codex && !codexKnown && "codex",
       gemini && !gemini.ok && !gemini.absent && "gemini",
     ].filter(Boolean);
     if (unreadable.length) {

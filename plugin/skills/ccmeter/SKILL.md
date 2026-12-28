@@ -41,8 +41,8 @@ With `--check`, 3 (a provider could not be read) takes precedence over 2.
   model's own weekly cap) matters only if the planned work uses that model. Tell the
   user which window, how full, and when it resets, and ask how to proceed rather than
   starting work that will stall or spill into paid usage.
-- Exit 3 means a provider could not be read (not logged in, offline, CLI missing): say
-  so instead of guessing.
+- Exit 3 means a provider could not be read (not logged in, offline, CLI missing, or a
+  Codex snapshot older than its window's reset): say so instead of guessing.
 - Claude readings are live. Codex can fall back to its most recent local rate-limit
   snapshot, and Gemini to a recent cached reading. The plain output labels these
   ("snapshot ... ago", "read ... ago"); in `--json` a reading without `live: true` is
