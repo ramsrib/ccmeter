@@ -29,6 +29,8 @@ test.concurrent("the window is the recorded model's; [1m] counts for the model i
     };
     expect(await limits()).toEqual([1000, 1000, 1000, 1000, 1000, 200, 200, 200]);
     expect(await limits({ CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" })).toEqual(models.map(() => 200));
+    await put(".claude/settings.json", '{"model":"opus[1m]","env":{"CLAUDE_CODE_DISABLE_1M_CONTEXT":"true"}}');
+    expect(await limits()).toEqual(models.map(() => 200)); // a plain terminal has it from the file alone
     await put(".claude/settings.json", '{"model":"opus[1m]"}');
     expect(await limits()).toEqual([1000, 1000, 1000, 1000, 1000, 1000, 200, 200]);
     await put("repo/.claude/settings.local.json", '{"model":"claude-opus-4-6"}');
@@ -42,8 +44,16 @@ test.concurrent("after a compaction, usage is unknown until the next reply", () 
     const waiting = await tool("ctxmeter", ["--session", "s"]);
     expect(waiting.code).toBe(2);
     expect(waiting.err).toContain("compacted since the last reply");
+    // --all names it, and a guard over all sessions can't pass on the others alone.
+    await put(".claude/projects/p/low.jsonl", lines(reply("claude-opus-4-6", 10_000)));
+    await put(".claude/projects/p/new.jsonl", lines({ type: "user", message: { content: "hi" } }));
+    const all = await tool("ctxmeter", ["--all", "--threshold", "80"]);
+    expect([all.code, all.out.includes("10k / 200k"), all.err]).toEqual([2, true, `ctxmeter: s: ${waiting.err.replace("ctxmeter: ", "")}`]);
+    expect((await tool("ctxmeter", ["--all", "--threshold", "5"])).code).toBe(1);
+    expect((await tool("ctxmeter", ["--all"])).code).toBe(0);
     await put(".claude/projects/p/s.jsonl", lines(reply("claude-opus-4-6", 190_000), boundary, reply("claude-opus-4-6", 30_000)));
     expect((await tool("ctxmeter", ["--session", "s"])).out).toContain("30k / 200k");
+    expect((await tool("ctxmeter", ["--all", "--threshold", "80"])).code).toBe(0); // "new" has no reply yet
   }));
 
 test.concurrent("a session with no transcript is not answered for by another one", () =>

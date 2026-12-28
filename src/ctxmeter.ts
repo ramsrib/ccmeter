@@ -57,8 +57,8 @@ function sessionId(transcript: string): string {
   return (transcript.split("/").pop() ?? "").replace(/\.jsonl$/, "");
 }
 
-/** The configured model, by Claude Code's precedence: project local, project, user. */
-function configuredModel(): string | undefined {
+/** A value from Claude Code's settings files, by its precedence: project local, project, user. */
+function setting(pick: (settings: any) => unknown): string | undefined {
   for (const p of [
     join(process.cwd(), ".claude", "settings.local.json"),
     join(process.cwd(), ".claude", "settings.json"),
@@ -66,8 +66,8 @@ function configuredModel(): string | undefined {
   ]) {
     if (!existsSync(p)) continue;
     try {
-      const model = JSON.parse(readFileSync(p, "utf8")).model;
-      if (typeof model === "string") return model;
+      const value = pick(JSON.parse(readFileSync(p, "utf8")));
+      if (value != null) return String(value);
     } catch {
       // unreadable / malformed — fall through to the next
     }
@@ -81,12 +81,15 @@ const LARGE_SINCE: Record<string, number> = { fable: 0, opus: 407, sonnet: 500, 
 
 /** The context window of a session that recorded `model`. */
 function windowOf(model: string | undefined): number {
+  // Claude Code puts a settings file's `env` over the shell's; a plain terminal has only the file.
+  const off = setting((s) => s.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT) ?? process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+  if (/^(1|true|yes|on)$/i.test(off ?? "")) return SMALL_WINDOW;
   // "claude-opus-4-8" is 408; the date in "claude-sonnet-4-20250514" is no minor version.
   const m = model?.match(/claude-(fable|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?!\d)/);
   const version = m ? Number(m[2]) * 100 + Number(m[3] ?? 0) : 0;
-  if (m && version >= LARGE_SINCE[m[1]!]! && process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT !== "1") return LARGE_WINDOW;
+  if (m && version >= LARGE_SINCE[m[1]!]!) return LARGE_WINDOW;
   // The suffix is on the configured model, which counts only when it is the one recorded here.
-  const configured = configuredModel();
+  const configured = setting((s) => s.model);
   const family = configured?.match(/fable|opus|sonnet|haiku/)?.[0];
   return configured?.includes("[1m]") && (!m || !family || family === m[1]) ? LARGE_WINDOW : SMALL_WINDOW;
 }
@@ -174,6 +177,8 @@ async function readContext(transcript: string, limitOverride?: number): Promise<
   return ctx;
 }
 
+const NO_REPLY = "no assistant message with usage yet";
+
 function scan(text: string, transcript: string, limitOverride?: number): Ctx {
   // Walk backwards: the newest usable assistant message is the live context.
   const lines = text.split("\n");
@@ -230,7 +235,7 @@ function scan(text: string, transcript: string, limitOverride?: number): Ctx {
   }
   return {
     ok: false,
-    error: "no assistant message with usage yet",
+    error: NO_REPLY,
     transcript,
     session: sessionId(transcript),
     project: projectLabel(transcript),
@@ -249,7 +254,7 @@ usage: ctxmeter [--all] [--session ID] [--transcript PATH] [--json]
   --json         machine-readable JSON
   --limit N      context window size in tokens (default: from the session's model)
   --threshold N  exit 1 when usage is at/above N% (for hooks and guards);
-                 with --all, when any listed session is
+                 with --all, when any session is (2 when none is but one is unknown)
   --no-color     disable ANSI color
   -h, --help     show this help
   -V, --version  print the version
@@ -329,9 +334,16 @@ async function main() {
     const rows = await allTranscripts();
     const fresh = rows.filter((r) => now - r.mtime <= idleMs);
     const results: Ctx[] = [];
+    let unknown = 0; // compacted or unreadable; a session with no reply yet has used nothing to speak of
     for (const { path, mtime } of fresh) {
       const c = await readContext(path, limitOverride);
-      if (!c.ok) continue;
+      if (!c.ok) {
+        if (c.error !== NO_REPLY) {
+          unknown++;
+          console.error(`ctxmeter: ${sessionId(path).slice(0, 8)}: ${c.error}`);
+        }
+        continue;
+      }
       results.push({ ...c, resolvedBy: "transcript" });
       if (!values.json) console.log(renderRow(style, c, { showSession: true, ageMs: now - mtime }));
     }
@@ -344,7 +356,7 @@ async function main() {
     }
     if (!results.length) process.exit(2);
     // exitCode, not exit(): a long --json list may still be on its way out.
-    if (threshold !== undefined && results.some((c) => c.pct! >= threshold)) process.exitCode = 1;
+    if (threshold !== undefined) process.exitCode = results.some((c) => c.pct! >= threshold) ? 1 : unknown ? 2 : 0;
     return;
   }
 

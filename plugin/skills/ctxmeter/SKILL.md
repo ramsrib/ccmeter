@@ -30,7 +30,7 @@ ctxmeter --threshold 80       # exit 1 at or above 80%
 ```
 
 Exit: 0 normal, 1 at or above `--threshold` (with `--all`, any session), 2 usage could
-not be determined (also right after a compaction, until the next reply).
+not be determined (with `--all`, of any session, when none is at the threshold) (also right after a compaction, until the next reply).
 
 ## Reading the number
 
