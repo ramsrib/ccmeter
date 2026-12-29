@@ -34,7 +34,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { readAntigravity, type AntigravityUsage } from "./lib/antigravity.ts";
-import { claudeDir, claudeProfile, codexDir } from "./lib/dirs.ts";
+import { claudeDir, claudeLogin, codexDir } from "./lib/dirs.ts";
 import { readHistory, type HistoryEntry } from "./lib/history.ts";
 import { stringifyJson } from "./lib/json.ts";
 import { codexPlanLabel, colorEnabled, makeStyle, type Style } from "./lib/format.ts";
@@ -625,7 +625,7 @@ function build(
   history: HistoryEntry[],
   model?: string,
   plans: Map<string, string> = new Map(),
-  accounts: string[] = [], // codex: the window's accounts, found before any --model filter
+  accounts = new Map<string, number>(), // codex: the window's accounts and where each one's starts, found before any --model filter
 ): Report {
   const byPoints = provider === "codex" || (provider === "gemini" && spends.some((s) => s.points > 0));
   const metric = (x: Amount) => byPoints ? x.points : x.cost;
@@ -716,28 +716,40 @@ function build(
     const hi = Math.round(Math.max(...vals));
     return lo === hi ? `${lo}%` : `${lo}→${hi}%`;
   };
-  const multi = accounts.length > 1;
+  const multi = accounts.size > 1;
+  const inWindow = (r: Reading) => r.t >= (accounts.get(r.account) ?? since);
   for (const h of report.hours) {
     const inHour = (t: number) => t >= Math.max(h.hourMs, since) && t < h.hourMs + 3600e3;
     if (provider === "codex") {
-      const parts = (multi ? accounts : [null]).flatMap((a) => {
-        const v = readings.filter((r) => inHour(r.t) && (a === null || r.account === a)).map((r) => r.pct);
+      const parts = (multi ? [...accounts.keys()] : [null]).flatMap((a) => {
+        const v = readings.filter((r) => inHour(r.t) && inWindow(r) && (a === null || r.account === a)).map((r) => r.pct);
         return v.length ? [a === null ? span(v) : `${codexPlanLabel(plans.get(a)) ?? "?"} ${a.slice(0, 8)} ${span(v)}`] : [];
       });
       if (parts.length) h.readings = `read weekly ${parts.join(" · ")}`;
     } else if (provider === "claude") {
-      const es = history.filter((e) => e.claude && inHour(e.at));
-      const five = es.map((e) => (e.claude!.five_hour ?? e.claude!.fiveHour)?.pct).filter((x): x is number => x != null);
-      const week = es.map((e) => e.claude!.weekly?.pct).filter((x): x is number => x != null);
-      const parts = [five.length && `5h ${span(five)}`, week.length && `weekly ${span(week)}`].filter(Boolean);
-      if (parts.length) h.readings = `read ${parts.join(" · ")}`;
+      // The login and each gateway may be different accounts: one range each, named when
+      // there are several, or when the row is too old to say which login it was.
+      const routes = new Map<string, HistoryEntry["claude"][]>();
+      for (const { at, claude } of history) {
+        if (!claude || !inHour(at)) continue;
+        const url = claude.route?.base_url ?? claude.route?.baseUrl;
+        const name = claude.config_dir === undefined ? "unknown login" : url ? `via ${url.replace(/^https?:\/\//, "")}` : "login";
+        routes.set(name, [...(routes.get(name) ?? []), claude]);
+      }
+      const parts = [...routes].flatMap(([name, es]) => {
+        const five = es.map((e) => (e!.five_hour ?? e!.fiveHour)?.pct).filter((x): x is number => x != null);
+        const week = es.map((e) => e!.weekly?.pct).filter((x): x is number => x != null);
+        const read = [five.length && `5h ${span(five)}`, week.length && `weekly ${span(week)}`].filter(Boolean).join(" · ");
+        return read ? [routes.size > 1 || name === "unknown login" ? `${name} ${read}` : read] : [];
+      });
+      if (parts.length) h.readings = `read ${parts.join(", ")}`;
     }
   }
   if (provider === "codex") {
     const rangeOf = (rs: Reading[]) => (rs.length ? { from: rs[0]!.pct, to: rs[rs.length - 1]!.pct } : undefined);
-    const inWin = readings.filter((r) => r.t >= since);
+    const inWin = readings.filter(inWindow);
     if (!multi) report.range = rangeOf(inWin);
-    report.accounts = accounts.map((id) => ({
+    report.accounts = [...accounts.keys()].map((id) => ({
       id,
       plan: plans.get(id) ?? "?",
       range: multi ? rangeOf(inWin.filter((r) => r.account === id)) : report.range,
@@ -892,9 +904,11 @@ async function main() {
     want("codex") ? collectCodex(scanFrom, sessions) : Promise.resolve({ spends: [], readings: [], plans: new Map() }),
     readHistory(want("gemini") ? scanFrom - WEEK_MS : scanFrom),
   ]);
-  // Only this login's Claude readings.
-  const profile = claudeProfile();
-  const history = meterHistory.filter((e) => e.at >= scanFrom && (e.claude?.config_dir ?? e.claude?.configDir) === profile);
+  // This login's Claude readings, and those too old to say whose they are: shown as such
+  // in the hours, but no reset time is taken from them.
+  const login = claudeLogin();
+  const history = meterHistory.filter(({ at, claude: c }) =>
+    at >= scanFrom && c && (c.config_dir === undefined || (c.config_dir === login.configDir && c.config_base === login.configBase)));
 
   resolveRepoProjects(sessions);
 
@@ -907,18 +921,12 @@ async function main() {
     while (t <= now) t += WEEK_MS;
     return t - WEEK_MS;
   };
-  // With several accounts, the earliest of their current windows, so none
-  // loses the start of its week.
-  const codexStarts = codexAccounts(codexData.readings).map((a) =>
-    windowStart(codexData.readings.findLast((r) => r.account === a)?.resetsAt),
-  );
   const earliest = (starts: (number | null)[]) =>
     starts.reduce<number | null>((m, s) => (s !== null && (m === null || s < m) ? s : m), null);
-  const codexReset = codexStarts.length > 1 ? earliest(codexStarts) : windowStart(codexData.readings.at(-1)?.resetsAt);
-  // The same for Claude: the login and each gateway may be different accounts, and
-  // the transcripts don't say which one a call went to.
+  // For Claude, the earliest of the login's and each gateway's: they may be different
+  // accounts, and ccburn can't tell which one a call went to.
   const claudeWeeks = new Map(
-    history.flatMap((e) => (e.claude?.weekly ? [[JSON.stringify(e.claude.route ?? null), e.claude.weekly] as const] : [])),
+    history.flatMap((e) => (e.claude?.weekly && e.claude.config_dir !== undefined ? [[JSON.stringify(e.claude.route ?? null), e.claude.weekly] as const] : [])),
   );
   const claudeReset = earliest([...claudeWeeks.values()].map((w) => windowStart(w.resets_at ?? w.resetsAt)));
   const since = (reset: number | null): [number, string] =>
@@ -931,16 +939,25 @@ async function main() {
     reports.push(build("claude", spends, sessions, from, why, values.by!, top, [], history, values.model));
   }
   if (want("codex")) {
-    const [from, why] = since(codexReset);
     const scanned = [...codexData.spends, ...claudeAll.filter((s) => s.provider === "codex")];
-    const spends = scanned.filter((s) => s.t >= from);
-    const accounts = codexAccounts(codexData.readings.filter((r) => r.t >= from), spends);
+    // Each account's week is its own, so each one's calls are cut at its own start.
+    const known = codexAccounts(codexData.readings, codexData.spends);
+    const startOf = (a: string) =>
+      since(windowStart(codexData.readings.findLast((r) => r.account === a || (known.length < 2 && !r.account))?.resetsAt));
+    const starts = new Map(known.map((a) => [a, startOf(a)[0]] as const));
+    const accounts = new Map(
+      [...starts].filter(([a, start]) => [...codexData.readings, ...codexData.spends].some((x) => x.account === a && x.t >= start)),
+    );
+    // Calls that record no account are cut where the report starts.
+    const shown = accounts.size ? [...accounts.keys()] : known.length ? known : [""];
+    const [from, why] = shown.map(startOf).sort((a, b) => a[0] - b[0])[0]!;
+    const spends = scanned.filter((s) => s.t >= (starts.get(s.account ?? "") ?? from));
     // One meter per account: with several, each account's rises are split
     // over its own calls only, and calls with no account (gateway, old
     // rollouts) can't be placed on either meter. Allocate over everything
     // scanned, so a rise that spans the start is shared with the calls before it.
-    for (const a of accounts.length ? accounts : [""]) {
-      const on = (x: { account?: string }) => x.account === a || (accounts.length < 2 && !x.account);
+    for (const a of accounts.size ? accounts.keys() : [""]) {
+      const on = (x: { account?: string }) => x.account === a || (accounts.size < 2 && !x.account);
       allocatePoints(scanned.filter(on), codexData.readings.filter((r) => r.t >= scanFrom && on(r)));
     }
     // Filter after allocating: points are split across every call in a window.

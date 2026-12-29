@@ -9,9 +9,9 @@ const claudeCall = (id: string, t: number, model: string, usage: object) =>
   ({ type: "assistant", sessionId: id, timestamp: iso(t), message: { id, model, usage } });
 
 /** A rollout whose turns each add 1M input tokens, read at a weekly percentage. */
-const rollout = (model: string, turns: [t: number, pct: number][]) =>
+const rollout = (model: string, turns: [t: number, pct: number][], account = "test", reset = now + DAY) =>
   lines(
-    { type: "session_meta", payload: { creator_account_id: "test" } },
+    { type: "session_meta", payload: { creator_account_id: account } },
     { type: "turn_context", payload: { model } },
     ...turns.map(([t, pct], i) => ({
       type: "event_msg",
@@ -19,7 +19,7 @@ const rollout = (model: string, turns: [t: number, pct: number][]) =>
       payload: {
         type: "token_count",
         info: { total_token_usage: { input_tokens: (i + 1) * 1e6 }, last_token_usage: { input_tokens: 1000 } },
-        rate_limits: { plan_type: "pro", primary: { window_minutes: 10080, used_percent: pct, resets_at: Math.floor((now + DAY) / 1000) } },
+        rate_limits: { plan_type: "pro", primary: { window_minutes: 10080, used_percent: pct, resets_at: Math.floor(reset / 1000) } },
       },
     })),
   );
@@ -77,8 +77,8 @@ test.concurrent("Claude's week starts at the earliest of the login's and each ga
   sandbox(async ({ put, tool }) => {
     const login = now + DAY;
     await put("state/ccmeter/history.jsonl", lines(
-      { at_ms: now - 2 * HOUR, claude: { weekly: { pct: 60, resets_at: iso(login) } } },
-      { at_ms: now - HOUR, claude: { route: { base_url: "http://gateway", auth: "bearer" }, weekly: { pct: 5, resets_at: iso(now + 6.5 * DAY) } } },
+      { at_ms: now - 2 * HOUR, claude: { config_dir: null, weekly: { pct: 60, resets_at: iso(login) } } },
+      { at_ms: now - HOUR, claude: { config_dir: null, route: { base_url: "http://gateway", auth: "bearer" }, weekly: { pct: 5, resets_at: iso(now + 6.5 * DAY) } } },
     ));
     const { claude } = await report(tool, ["--claude"]);
     expect([claude.since_ms, claude.since_why]).toEqual([login - 7 * DAY, "weekly window"]);
@@ -86,11 +86,11 @@ test.concurrent("Claude's week starts at the earliest of the login's and each ga
 
 test.concurrent("each CLAUDE_CONFIG_DIR is its own login: one relative path in two places, two spellings of one place", () =>
   sandbox(async ({ home, put, tool }) => {
-    const reset: Record<string, number> = { a: now + 6 * DAY, b: now + DAY, c: now + 3 * DAY };
+    const reset: Record<string, number> = { a: now + 6 * DAY, b: now + DAY, c: now + 3 * DAY, d: now + 4 * DAY };
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (r) =>
       Response.json({ seven_day: { utilization: 20, resets_at: iso(reset[r.headers.get("authorization")!.slice(7)]!) } }) });
     try {
-      const logins = [["a", "a", "profile"], ["b", "b", "profile"], ["c", "a", join(home, "a/profile")]] as const;
+      const logins = [["a", "a", "profile"], ["b", "b", "profile"], ["c", "a", join(home, "a/profile")], ["d", "a", `${home}/a/./profile`]] as const;
       const env = (dir: string) => ({ CLAUDE_CONFIG_DIR: dir, CCMETER_CLAUDE_USAGE_URL: server.url.href });
       for (const [token, cwd, dir] of logins) {
         await put(`${cwd}/profile/.credentials.json`, JSON.stringify({ claudeAiOauth: { accessToken: token } }));
@@ -120,8 +120,51 @@ test.concurrent("Claude's week is that of the profile reported on, as ccmeter re
       expect(await since({ CLAUDE_CONFIG_DIR: other })).toBe(resets.other! - 7 * DAY);
       expect(await since()).toBe(resets.default! - 7 * DAY);
       const rows = (await readFile(join(home, "state/ccmeter/history.jsonl"), "utf8")).trim().split("\n").map((l) => JSON.parse(l));
-      expect(rows.map((r) => Object.keys(r.claude).sort().join(" "))).toEqual(["config_dir weekly", "weekly"]);
+      expect(rows.map((r) => Object.keys(r.claude).sort().join(" "))).toEqual(["config_dir weekly", "config_dir weekly"]);
     } finally {
       server.stop(true);
     }
+  }));
+
+test.concurrent("a Claude reading from before logins were recorded sets no week, and its hours say so", () =>
+  sandbox(async ({ put, tool }) => {
+    const other = { at_ms: now - HOUR, claude: { weekly: { pct: 40, resets_at: iso(now + 6 * DAY + 20 * HOUR) } } };
+    const calls = lines(claudeCall("a", now - 3 * DAY, "claude-opus-5-6", { input_tokens: 1e6 }), claudeCall("b", now - HOUR, "claude-opus-5-6", { input_tokens: 1e6 }));
+    await put(".claude/projects/p/s.jsonl", calls);
+    await put("state/ccmeter/history.jsonl", lines(other));
+    const { claude } = await report(tool, ["--claude"]);
+    expect([claude.total.calls, claude.since_why]).toEqual([2, "last 7 days"]);
+    expect(claude.hours.at(-1).readings).toBe("read unknown login weekly 40%");
+  }));
+
+test.concurrent("each account in an hour gets its own Claude range", () =>
+  sandbox(async ({ put, tool }) => {
+    const t = Math.floor(now / HOUR) * HOUR - HOUR;
+    const row = (min: number, pct: number, route?: object) => ({ at_ms: t + min * 60_000, claude: { config_dir: null, route, weekly: { pct, resets_at: iso(now + DAY) } } });
+    const gateway = { base_url: "http://gateway:8080", auth: "bearer" };
+    await put(".claude/projects/p/s.jsonl", lines(claudeCall("a", t + 60_000, "claude-opus-5-6", { input_tokens: 1e6 })));
+    const read = async () => (await report(tool, ["--claude"])).claude.hours[0].readings;
+    await put("state/ccmeter/history.jsonl", lines(row(1, 80), row(2, 5, gateway), row(3, 82)));
+    expect(await read()).toBe("read login weekly 80→82%, via gateway:8080 weekly 5%");
+    await put("state/ccmeter/history.jsonl", lines(row(1, 80), row(3, 82)));
+    expect(await read()).toBe("read weekly 80→82%");
+  }));
+
+test.concurrent("each Codex account's calls and range start at its own week", () =>
+  sandbox(async ({ put, tool }) => {
+    await put(".codex/sessions/a.jsonl", rollout("gpt-6.1-sol", [[now - 5 * DAY, 1], [now - 4 * DAY, 3]], "first", now + DAY));
+    // The second account's week began a day ago; the 40% is its last one's.
+    await put(".codex/sessions/b.jsonl", rollout("gpt-6.1-sol", [[now - 3 * DAY, 20], [now - 2 * DAY, 40]], "second", now - DAY));
+    await put(".codex/sessions/c.jsonl", rollout("gpt-6.1-sol", [[now - 3 * HOUR, 0], [now - 2 * HOUR, 5]], "second", now + 6 * DAY));
+    const { codex } = await report(tool, ["--codex"]);
+    expect([codex.total.calls, codex.total.points, codex.since_ms]).toEqual([4, 7, Math.floor((now + DAY) / 1000) * 1000 - 7 * DAY]);
+    expect(codex.accounts.map((a: any) => [a.id, a.range.from, a.range.to])).toEqual([["first", 1, 3], ["second", 0, 5]]);
+    expect((await report(tool, ["--codex", "--since", "7d"])).codex.total.calls).toBe(6); // an explicit start is everyone's
+  }));
+
+test.concurrent("a Codex account that hasn't run since its week began has nothing in it", () =>
+  sandbox(async ({ put, tool }) => {
+    await put(".codex/sessions/a.jsonl", rollout("gpt-6.1-sol", [[now - 3 * DAY, 20]], "only", now - DAY));
+    const { codex } = await report(tool, ["--codex"]);
+    expect([codex.total.calls, codex.since_why]).toEqual([0, "weekly window"]);
   }));

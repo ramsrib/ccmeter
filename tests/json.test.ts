@@ -59,7 +59,8 @@ test("ccmeter JSON and history keys", async () => {
       keys(json.claude, "ok route five_hour scoped");
       keys(json.codex, "ok captured_at_ms plan weekly");
       keys(json.gemini, "ok captured_at_ms via groups live");
-      keys(row.claude, "route five_hour scoped");
+      keys(row.claude, "config_dir route five_hour scoped");
+      expect(row.claude.config_dir).toBeNull();
       keys(row.codex, "captured_at_ms weekly");
       keys(row.gemini, "captured_at_ms groups");
       for (const value of [json, row]) {

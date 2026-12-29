@@ -40,7 +40,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { claudeRouteFromEnv, keychainWouldPrompt, loadAgyToken, loadClaudeCreds, routeAuth, type ClaudeRoute } from "./lib/creds.ts";
-import { claudeProfile, codexDir } from "./lib/dirs.ts";
+import { claudeLogin, codexDir } from "./lib/dirs.ts";
 import { appendHistory } from "./lib/history.ts";
 import { stringifyJson } from "./lib/json.ts";
 import { jsonlRecursive, readJsonl } from "./lib/walk.ts";
@@ -204,7 +204,7 @@ const CLAUDE_DIRECT_TIMEOUT_MS = 10_000;
  * The CLI's "signed out" is its answer, not a reason to read the Keychain: a
  * token found there could only be another sign-in than the one sessions use.
  *
- * When the direct read fails (no readable token, a locked Keychain, a 429),
+ * When the direct read fails (no readable token, a locked Keychain, a 429) or has no window to show,
  * the CLI is all there is, and the run waits for it.
  */
 async function getClaudeLogin(direct: boolean, others: Promise<unknown> | null): Promise<ClaudeUsage> {
@@ -221,13 +221,16 @@ async function getClaudeLogin(direct: boolean, others: Promise<unknown> | null):
     // A CLI still on its way can still answer first; one that can't answer (null) waits for the direct read.
     const cliFirst = cli ? cli.answer.then((a) => a ?? read) : read;
     const first = await Promise.race([cliFirst, read]);
-    if (first.ok || first.via === "cli") return first;
+    if ((first.ok && hasWindow(first)) || first.via === "cli") return first;
     cli ??= getClaudeCli(direct);
     return (await cli.answer) ?? first;
   } finally {
     cli?.stop();
   }
 }
+
+/** Whether a reading has a window at all; one with only credits says nothing about quota. */
+const hasWindow = (u: ClaudeUsage): boolean => !!(u.fiveHour || u.weekly || u.scoped?.length);
 
 /** The direct read of the login's usage; never throws. */
 async function readClaudeDirect(): Promise<ClaudeUsage> {
@@ -269,7 +272,7 @@ async function getOAuthUsage(
 
   const out = claudeUsageFromPayload((await res.json()) as any, plan);
   // A reply that says nothing about usage is no reading: --check would call it fine.
-  if (!out.fiveHour && !out.weekly && !out.scoped?.length && !out.credits)
+  if (!hasWindow(out) && !out.credits)
     return { ok: false, error: "the usage endpoint reported no usage windows", plan: plan };
   if (route) out.route = { baseUrl: route.baseUrl, auth: routeAuth(route) };
   return out;
@@ -498,12 +501,13 @@ async function getGatewayUsage(route: ClaudeRoute, loginToken?: string): Promise
   }
 
   // fetch drops Authorization when a redirect leaves the host, but not x-api-key,
-  // so redirects are followed by hand, and only on the same host (or from its http
-  // to its https). Any other, such as a sign-in page, is reported as the HTTP status it is.
+  // so redirects are followed by hand, as fetch does it (307 and 308 repeat the POST,
+  // the others turn it into a GET, up to 20) but only on the same host, and never from
+  // https to http. Any other, such as a sign-in page, is reported as the HTTP status it is.
   const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
-  const probe = (url: string): Promise<Response> =>
+  const probe = (url: string, method = "POST"): Promise<Response> =>
     fetch(url, {
-      method: "POST",
+      method,
       redirect: "manual",
       headers: {
         ...auth,
@@ -511,22 +515,23 @@ async function getGatewayUsage(route: ClaudeRoute, loginToken?: string): Promise
         "User-Agent": CLAUDE_UA,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        model: PROBE_MODEL,
-        max_tokens: 1,
-        messages: [{ role: "user", content: "quota" }],
-      }),
+      body:
+        method === "POST"
+          ? JSON.stringify({ model: PROBE_MODEL, max_tokens: 1, messages: [{ role: "user", content: "quota" }] })
+          : undefined,
       signal,
     });
   let res: Response;
   try {
     let url = `${route.baseUrl}/v1/messages`;
     res = await probe(url);
-    for (let hop = 0; hop < 5 && [307, 308].includes(res.status); hop++) {
-      const to = new URL(res.headers.get("location") ?? "", url);
+    let method = "POST";
+    for (let hop = 0; hop < 20 && [301, 302, 303, 307, 308].includes(res.status) && res.headers.has("location"); hop++) {
+      const to = new URL(res.headers.get("location")!, url);
       if (to.host !== host || (to.protocol !== "https:" && url.startsWith("https:"))) break;
       url = to.href;
-      res = await probe(url);
+      if (res.status < 307) method = "GET";
+      res = await probe(url, method);
     }
   } catch (e) {
     return { ok: false, error: `${host}: request failed: ${(e as Error).message}`, route: routeInfo };
@@ -744,7 +749,8 @@ function getCodexLive(): Promise<CodexUsage | null> {
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn("codex", ["app-server"], { cwd: tmpdir(), stdio: ["pipe", "pipe", "ignore"] });
+      const env = process.env.CODEX_HOME ? { ...process.env, CODEX_HOME: codexDir() } : process.env;
+      child = spawn("codex", ["app-server"], { cwd: tmpdir(), env, stdio: ["pipe", "pipe", "ignore"] });
     } catch {
       return resolve(null);
     }
@@ -825,12 +831,13 @@ function findRateLimits(o: any): any {
 }
 
 async function getCodexSnapshot(): Promise<CodexUsage> {
-  const base = join(codexDir(), "sessions");
-  if (!existsSync(base)) return { ok: false, error: "no Codex sessions — run codex once" };
+  // Archiving a session moves its rollout, which may hold the newest snapshot.
+  const bases = ["sessions", "archived_sessions"].map((d) => join(codexDir(), d));
+  if (!bases.some((d) => existsSync(d))) return { ok: false, error: "no Codex sessions — run codex once" };
 
   // Newest rollout files first; the latest snapshot lives in the freshest one.
   const files: { path: string; mtime: number }[] = [];
-  for (const p of await jsonlRecursive(base)) {
+  for (const p of (await Promise.all(bases.map(jsonlRecursive))).flat()) {
     try {
       files.push({ path: p, mtime: statSync(p).mtimeMs });
     } catch {
@@ -1138,7 +1145,10 @@ function geminiCachePath(env: NodeJS.ProcessEnv = process.env): string {
 function readGeminiCache(): GeminiUsage | null {
   try {
     const u = JSON.parse(readFileSync(geminiCachePath(), "utf8"));
-    return u && typeof u === "object" && typeof u.capturedAt === "number" ? (u as GeminiUsage) : null;
+    if (!u || typeof u !== "object" || typeof u.capturedAt !== "number") return null;
+    // A window that has reset since says nothing about now: no reading, so a new one is taken.
+    const past = (w?: UsageWindow) => typeof w?.resetsAt === "number" && w.resetsAt <= Date.now();
+    return (u as GeminiUsage).groups?.some((g) => past(g.fiveHour) || past(g.weekly)) ? null : (u as GeminiUsage);
   } catch {
     return null;
   }
@@ -1523,7 +1533,7 @@ async function main() {
     at: Date.now(),
     claude: claude?.ok
       ? {
-          configDir: claudeProfile(),
+          ...claudeLogin(),
           route: claude.route,
           plan: claude.plan,
           fiveHour: claude.fiveHour,
@@ -1564,7 +1574,7 @@ async function main() {
     const codexKnown =
       codex?.ok && (codex.fiveHour || codex.weekly) && !lapsed(codex, codex.fiveHour) && !lapsed(codex, codex.weekly);
     const unreadable = [
-      claude && !claude.ok && "claude",
+      claude && !(claude.ok && hasWindow(claude)) && "claude",
       codex && !codexKnown && "codex",
       gemini && !gemini.ok && !gemini.absent && "gemini",
     ].filter(Boolean);
