@@ -1,12 +1,11 @@
 // Local Antigravity usage. The CLI and desktop stores share the same layout.
 import { copyFileSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { openDatabase } from "./sqlite.ts";
 
-const require = createRequire(import.meta.url);
 const DB_FILES = ["", "-wal", "-shm"];
 
 function fileVersion(path: string) {
@@ -28,9 +27,7 @@ function readCopy<T>(path: string, read: (db: DatabaseSync) => T): T | undefined
 
     // Bun on macOS needs a writable directory and connection to initialize
     // shared memory when a WAL-mode database was closed without sidecars.
-    const db: DatabaseSync = process.versions.bun
-      ? new (require("bun:sqlite").Database)(copy, { readwrite: true })
-      : new (require("node:sqlite").DatabaseSync)(copy);
+    const db = openDatabase(copy);
     try {
       return read(db);
     } finally {

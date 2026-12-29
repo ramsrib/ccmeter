@@ -1,9 +1,9 @@
-import { expect, mock, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
 import { existsSync, lstatSync } from "node:fs";
-import * as fs from "node:fs/promises";
 import { mkdir, readFile, symlink, utimes } from "node:fs/promises";
 import { join } from "node:path";
-import { DAY, iso, sandbox, type Sandbox } from "./sandbox.ts";
+import { DAY, iso, REPO, sandbox, type Sandbox } from "./sandbox.ts";
 
 const now = Date.now();
 
@@ -31,8 +31,8 @@ test.concurrent("checks that run while the history is trimmed all keep their row
       await s.put("state/ccmeter/history.jsonl", rows);
       expect(await checks(s, 12)).toEqual(Array(12).fill(0));
       const kept = await read(path);
-      const added = new Set(kept.flatMap((r) => r.claude.weekly?.pct ?? []));
-      expect(added.size).toBe(12);
+      const added = kept.flatMap((r) => r.claude.weekly?.pct ?? []).sort((a, b) => a - b);
+      expect(added).toEqual(Array.from({ length: 12 }, (_, i) => i + 1));
       expect(kept.filter((r) => r.claude.pad).length).toBe(9000);
       expect(existsSync(`${path}.trim`)).toBe(false);
     }
@@ -51,30 +51,49 @@ test.concurrent("a trim that died is cleared, and a symlinked history stays one"
     expect((await read(link)).length).toBe(9002);
   }));
 
-test("a row written just as a trim replaces the file is added to the new one", () =>
-  sandbox(async ({ home }) => {
-    const path = join(home, "history.jsonl");
-    const real = { ...fs };
-    let swapped = false;
-    mock.module("node:fs/promises", () => ({
-      ...real,
-      open: async (...args: Parameters<typeof fs.open>) => {
-        const file = await real.open(...args);
-        if (args[0] === path && !swapped) {
-          swapped = true;
-          await real.writeFile(`${path}.new`, "");
-          await real.rename(`${path}.new`, path);
-        }
-        return file;
-      },
-    }));
-    process.env.CCMETER_HISTORY = path;
+// A trimmer that waits just before it replaces the file until another run has added its row,
+// or for a second if that run waits for it. Then it goes on, or is killed once the file is replaced.
+const trimmer = `
+  import { createRequire, syncBuiltinESMExports } from "node:module";
+  import { existsSync, writeFileSync } from "node:fs";
+  const fs = createRequire(import.meta.url)("node:fs/promises");
+  const { rename } = fs;
+  fs.rename = async (...args) => {
+    writeFileSync("renaming", "");
+    for (let i = 0; i < 50 && !existsSync("added"); i++) await new Promise((r) => setTimeout(r, 20));
+    await rename(...args);
+    if (process.env.KILLED) process.kill(process.pid, "SIGKILL");
+  };
+  syncBuiltinESMExports();
+  const { appendHistory } = await import(${JSON.stringify(join(REPO, "src/lib/history.ts"))});
+  await appendHistory({ at: ${now}, codex: { weekly: { pct: 2 } } });
+`;
+
+for (const KILLED of ["", "1"])
+  test.concurrent(`a row added while a trim replaces the file is there once${KILLED && ", even if the trim is killed"}`, () =>
+    sandbox(async (s) => {
+      await s.put("state/ccmeter/history.jsonl", rows);
+      await s.put("trimmer.mjs", trimmer);
+      const trimming = s.exec([process.execPath, "trimmer.mjs"], { env: { KILLED } });
+      while (!existsSync(join(s.home, "renaming"))) await Bun.sleep(5);
+      expect(await checks(s, 1)).toEqual([0]);
+      await s.put("added", "");
+      expect((await trimming).code).toBe(KILLED ? 137 : 0);
+      const kept = await read(join(s.home, "state/ccmeter/history.jsonl"));
+      expect(kept.slice(9000).map((r) => (r.codex ?? r.claude).weekly?.pct)).toEqual([2, 1]);
+      expect(kept.length).toBe(9002);
+    }), 20_000);
+
+test.concurrent("a run doesn't wait forever for one that is stopped", () =>
+  sandbox(async (s) => {
+    const path = join(s.home, "state/ccmeter/history.jsonl");
+    await s.put("state/ccmeter/history.jsonl", "");
+    const stopped = new Database(`${path}.lock`);
+    stopped.exec("BEGIN EXCLUSIVE");
     try {
-      const { appendHistory } = await import("../src/lib/history.ts");
-      await appendHistory({ at: now, codex: {} });
-      expect([swapped, (await read(path)).length]).toEqual([true, 1]);
+      expect(await checks(s, 1)).toEqual([0]);
     } finally {
-      delete process.env.CCMETER_HISTORY;
-      mock.module("node:fs/promises", () => real);
+      stopped.close();
     }
-  }));
+    expect((await read(path)).length).toBe(1);
+  }), 20_000);
