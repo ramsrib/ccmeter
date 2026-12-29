@@ -625,7 +625,7 @@ function build(
   history: HistoryEntry[],
   model?: string,
   plans: Map<string, string> = new Map(),
-  accounts = new Map<string, number>(), // codex: the window's accounts and where each one's starts, found before any --model filter
+  accounts: string[] = [], // codex: those with anything in their window, found before any --model filter
 ): Report {
   const byPoints = provider === "codex" || (provider === "gemini" && spends.some((s) => s.points > 0));
   const metric = (x: Amount) => byPoints ? x.points : x.cost;
@@ -716,27 +716,32 @@ function build(
     const hi = Math.round(Math.max(...vals));
     return lo === hi ? `${lo}%` : `${lo}→${hi}%`;
   };
-  const multi = accounts.size > 1;
-  const inWindow = (r: Reading) => r.t >= (accounts.get(r.account) ?? since);
+  const multi = accounts.length > 1;
   for (const h of report.hours) {
     const inHour = (t: number) => t >= Math.max(h.hourMs, since) && t < h.hourMs + 3600e3;
     if (provider === "codex") {
-      const parts = (multi ? [...accounts.keys()] : [null]).flatMap((a) => {
-        const v = readings.filter((r) => inHour(r.t) && inWindow(r) && (a === null || r.account === a)).map((r) => r.pct);
+      const parts = (multi ? accounts : [null]).flatMap((a) => {
+        const v = readings.filter((r) => inHour(r.t) && (a === null || r.account === a)).map((r) => r.pct);
         return v.length ? [a === null ? span(v) : `${codexPlanLabel(plans.get(a)) ?? "?"} ${a.slice(0, 8)} ${span(v)}`] : [];
       });
       if (parts.length) h.readings = `read weekly ${parts.join(" · ")}`;
     } else if (provider === "claude") {
       // The login and each gateway may be different accounts: one range each, named when
       // there are several, or when the row is too old to say which login it was.
-      const routes = new Map<string, HistoryEntry["claude"][]>();
+      const routes = new Map<string, { name: string; full: string; entries: HistoryEntry["claude"][] }>();
       for (const { at, claude } of history) {
         if (!claude || !inHour(at)) continue;
         const url = claude.route?.base_url ?? claude.route?.baseUrl;
+        const auth = claude.route?.auth;
         const name = claude.config_dir === undefined ? "unknown login" : url ? `via ${url.replace(/^https?:\/\//, "")}` : "login";
-        routes.set(name, [...(routes.get(name) ?? []), claude]);
+        const key = claude.config_dir === undefined ? "" : JSON.stringify([url, auth]);
+        const route = routes.get(key) ?? { name, full: `via ${url} (${auth})`, entries: [] };
+        route.entries.push(claude);
+        routes.set(key, route);
       }
-      const parts = [...routes].flatMap(([name, es]) => {
+      const parts = [...routes.values()].flatMap(({ name: short, full, entries: es }) => {
+        // In full where two would read the same: one gateway, two kinds of credentials.
+        const name = [...routes.values()].filter((r) => r.name === short).length > 1 ? full : short;
         const five = es.map((e) => (e!.five_hour ?? e!.fiveHour)?.pct).filter((x): x is number => x != null);
         const week = es.map((e) => e!.weekly?.pct).filter((x): x is number => x != null);
         const read = [five.length && `5h ${span(five)}`, week.length && `weekly ${span(week)}`].filter(Boolean).join(" · ");
@@ -747,12 +752,11 @@ function build(
   }
   if (provider === "codex") {
     const rangeOf = (rs: Reading[]) => (rs.length ? { from: rs[0]!.pct, to: rs[rs.length - 1]!.pct } : undefined);
-    const inWin = readings.filter(inWindow);
-    if (!multi) report.range = rangeOf(inWin);
-    report.accounts = [...accounts.keys()].map((id) => ({
+    if (!multi) report.range = rangeOf(readings);
+    report.accounts = accounts.map((id) => ({
       id,
       plan: plans.get(id) ?? "?",
-      range: multi ? rangeOf(inWin.filter((r) => r.account === id)) : report.range,
+      range: multi ? rangeOf(readings.filter((r) => r.account === id)) : report.range,
     }));
   }
   return report;
@@ -945,19 +949,18 @@ async function main() {
     const startOf = (a: string) =>
       since(windowStart(codexData.readings.findLast((r) => r.account === a || (known.length < 2 && !r.account))?.resetsAt));
     const starts = new Map(known.map((a) => [a, startOf(a)[0]] as const));
-    const accounts = new Map(
-      [...starts].filter(([a, start]) => [...codexData.readings, ...codexData.spends].some((x) => x.account === a && x.t >= start)),
-    );
+    const accounts = known.filter((a) => [...codexData.readings, ...codexData.spends].some((x) => x.account === a && x.t >= starts.get(a)!));
     // Calls that record no account are cut where the report starts.
-    const shown = accounts.size ? [...accounts.keys()] : known.length ? known : [""];
+    const shown = accounts.length ? accounts : known.length ? known : [""];
     const [from, why] = shown.map(startOf).sort((a, b) => a[0] - b[0])[0]!;
-    const spends = scanned.filter((s) => s.t >= (starts.get(s.account ?? "") ?? from));
+    const inWeek = (x: { t: number; account?: string }) => x.t >= (starts.get(x.account ?? "") ?? from);
+    const spends = scanned.filter(inWeek);
     // One meter per account: with several, each account's rises are split
     // over its own calls only, and calls with no account (gateway, old
     // rollouts) can't be placed on either meter. Allocate over everything
     // scanned, so a rise that spans the start is shared with the calls before it.
-    for (const a of accounts.size ? accounts.keys() : [""]) {
-      const on = (x: { account?: string }) => x.account === a || (accounts.size < 2 && !x.account);
+    for (const a of accounts.length ? accounts : [""]) {
+      const on = (x: { account?: string }) => x.account === a || (accounts.length < 2 && !x.account);
       allocatePoints(scanned.filter(on), codexData.readings.filter((r) => r.t >= scanFrom && on(r)));
     }
     // Filter after allocating: points are split across every call in a window.
@@ -971,7 +974,7 @@ async function main() {
         why,
         values.by!,
         top,
-        codexData.readings,
+        codexData.readings.filter(inWeek),
         history,
         values.model,
         codexData.plans,

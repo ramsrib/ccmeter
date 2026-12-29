@@ -146,6 +146,9 @@ test.concurrent("each account in an hour gets its own Claude range", () =>
     const read = async () => (await report(tool, ["--claude"])).claude.hours[0].readings;
     await put("state/ccmeter/history.jsonl", lines(row(1, 80), row(2, 5, gateway), row(3, 82)));
     expect(await read()).toBe("read login weekly 80→82%, via gateway:8080 weekly 5%");
+    // One gateway, two kinds of credentials: two accounts.
+    await put("state/ccmeter/history.jsonl", lines(row(1, 80, { ...gateway, auth: "api_key" }), row(2, 5, gateway), row(3, 6, gateway)));
+    expect(await read()).toBe("read via http://gateway:8080 (api_key) weekly 80%, via http://gateway:8080 (bearer) weekly 5→6%");
     await put("state/ccmeter/history.jsonl", lines(row(1, 80), row(3, 82)));
     expect(await read()).toBe("read weekly 80→82%");
   }));
@@ -160,6 +163,16 @@ test.concurrent("each Codex account's calls and range start at its own week", ()
     expect([codex.total.calls, codex.total.points, codex.since_ms]).toEqual([4, 7, Math.floor((now + DAY) / 1000) * 1000 - 7 * DAY]);
     expect(codex.accounts.map((a: any) => [a.id, a.range.from, a.range.to])).toEqual([["first", 1, 3], ["second", 0, 5]]);
     expect((await report(tool, ["--codex", "--since", "7d"])).codex.total.calls).toBe(6); // an explicit start is everyone's
+  }));
+
+test.concurrent("an account with nothing in its own week adds nothing to another's range", () =>
+  sandbox(async ({ put, tool }) => {
+    const t = Math.floor(now / HOUR) * HOUR - 30 * HOUR;
+    await put(".codex/sessions/a.jsonl", rollout("gpt-6.1-sol", [[t + 60_000, 10], [t + 180_000, 12]], "current", now + DAY));
+    await put(".codex/sessions/b.jsonl", rollout("gpt-6.1-sol", [[t + 240_000, 82]], "expired", now - DAY));
+    const { codex } = await report(tool, ["--codex"]);
+    expect([codex.total.calls, codex.range, codex.accounts.map((a: any) => a.id)]).toEqual([2, { from: 10, to: 12 }, ["current"]]);
+    expect(codex.hours.map((h: any) => h.readings)).toEqual(["read weekly 10→12%"]);
   }));
 
 test.concurrent("a Codex account that hasn't run since its week began has nothing in it", () =>
