@@ -944,26 +944,25 @@ async function main() {
   }
   if (want("codex")) {
     const scanned = [...codexData.spends, ...claudeAll.filter((s) => s.provider === "codex")];
-    // Each account's week is its own, so each one's calls are cut at its own start.
     const known = codexAccounts(codexData.readings, codexData.spends);
-    const startOf = (a: string) =>
-      since(windowStart(codexData.readings.findLast((r) => r.account === a || (known.length < 2 && !r.account))?.resetsAt));
-    const starts = new Map(known.map((a) => [a, startOf(a)[0]] as const));
-    const accounts = known.filter((a) => [...codexData.readings, ...codexData.spends].some((x) => x.account === a && x.t >= starts.get(a)!));
-    // Calls that record no account are cut where the report starts.
-    const shown = accounts.length ? accounts : known.length ? known : [""];
-    const [from, why] = shown.map(startOf).sort((a, b) => a[0] - b[0])[0]!;
-    const inWeek = (x: { t: number; account?: string }) => x.t >= (starts.get(x.account ?? "") ?? from);
+    // Whose meter a call or reading is on. Those that name no account (gateway,
+    // old rollouts) are the only account's when one is known, and taken for one
+    // unnamed account's when none is; with several they can't be placed on any.
+    const all = known.length ? known : [""];
+    const meterOf = (x: { account?: string }) => x.account || (all.length === 1 ? all[0] : undefined);
+    // Each account's week is its own, so each one's calls are cut at its own start.
+    const startOf = (a: string) => since(windowStart(codexData.readings.findLast((r) => meterOf(r) === a)?.resetsAt));
+    const starts = new Map(all.map((a) => [a, startOf(a)[0]] as const));
+    const meters = all.filter((a) => [...codexData.readings, ...codexData.spends].some((x) => meterOf(x) === a && x.t >= starts.get(a)!));
+    // Calls that can't be placed are cut where the report starts.
+    const [from, why] = (meters.length ? meters : all).map(startOf).sort((a, b) => a[0] - b[0])[0]!;
+    const inWeek = (x: { t: number; account?: string }) => x.t >= (starts.get(meterOf(x) ?? "") ?? from);
     const spends = scanned.filter(inWeek);
-    // One meter per account: each account's rises are split over its own calls
-    // only. Calls and readings with no account (gateway, old rollouts) are the
-    // account's when only one is known; otherwise, even if just one has run this
-    // week, they can't be placed on any. Allocate over everything scanned, so a
-    // rise that spans the start is shared with the calls before it.
-    const meters = accounts.length ? accounts : [""];
-    const on = (a: string, x: { account?: string }) => (x.account ?? "") === a || (known.length < 2 && !x.account);
+    // One meter per account: each one's rises are split over its own calls only.
+    // Allocate over everything scanned, so a rise that spans the start is shared
+    // with the calls before it.
     for (const a of meters)
-      allocatePoints(scanned.filter((s) => on(a, s)), codexData.readings.filter((r) => r.t >= scanFrom && on(a, r)));
+      allocatePoints(scanned.filter((s) => meterOf(s) === a), codexData.readings.filter((r) => r.t >= scanFrom && meterOf(r) === a));
     // Filter after allocating: points are split across every call in a window.
     const kept = spends.filter(ofModel);
     reports.push(
@@ -975,11 +974,11 @@ async function main() {
         why,
         values.by!,
         top,
-        codexData.readings.filter((r) => inWeek(r) && meters.some((a) => on(a, r))),
+        codexData.readings.filter((r) => inWeek(r) && meters.includes(meterOf(r)!)),
         history,
         values.model,
         codexData.plans,
-        accounts,
+        meters.filter(Boolean),
       ),
     );
   }

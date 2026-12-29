@@ -216,6 +216,26 @@ test.concurrent("an account with nothing in its own week adds nothing to another
     expect(old.hours.map((h: any) => h.readings)).toEqual(["read weekly 10→12%"]);
   }));
 
+test.concurrent("Codex rollouts that name no account are placed only when it can be one account's", () =>
+  sandbox(async ({ put, tool }) => {
+    const min = (n: number) => now - n * 60_000;
+    await put(".codex/sessions/x.jsonl", rollout("gpt-6.1-sol", [[min(40), 10], [min(20), 12]], ""));
+    await put(".codex/sessions/y.jsonl", rollout("gpt-6.1-sol", [[min(30), 12], [min(10), 14]], ""));
+    const read = async () => {
+      const { codex } = await report(tool, ["--codex", "--since", "1h"]);
+      expect([codex.total.calls, codex.total.usd > 0]).toEqual([4, true]);
+      return [codex.total.points, codex.range, codex.accounts.map((a: any) => a.id), codex.hours.some((h: any) => h.readings)];
+    };
+    expect(await read()).toEqual([4, { from: 10, to: 14 }, [], true]);
+    // The only account known, though it named itself just before the report starts.
+    await put(".codex/sessions/a.jsonl", rollout("gpt-6.1-sol", [[now - 3 * HOUR, 9]], "first"));
+    expect(await read()).toEqual([5, { from: 10, to: 14 }, ["first"], true]);
+    // Either of two, neither of which named itself in the report: on no meter.
+    await put(".codex/sessions/b.jsonl", rollout("gpt-6.1-sol", [[now - 2 * HOUR, 80]], "second"));
+    expect(await read()).toEqual([0, undefined, [], false]);
+    expect((await tool("ccburn", ["--codex", "--since", "1h"])).code).toBe(0);
+  }));
+
 test.concurrent("a Codex account that hasn't run since its week began has nothing in it", () =>
   sandbox(async ({ put, tool }) => {
     await put(".codex/sessions/a.jsonl", rollout("gpt-6.1-sol", [[now - 3 * DAY, 20]], "only", now - DAY));
