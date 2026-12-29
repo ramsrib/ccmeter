@@ -12,7 +12,7 @@
  * compaction — after a compact the prompt shrinks and `cache_read` drops with it.
  *
  * Window size is not recorded in the transcript, so it comes from the recorded
- * model: current ones run with 1M by default, Opus 4.6 and Sonnet 4.6 only when
+ * model: current and unknown ones run with 1M by default, Opus 4.6 and Sonnet 4.6 only when
  * the configured model carries a `[1m]` suffix. It self-corrects if the observed
  * usage proves the window must be larger.
  *
@@ -141,22 +141,28 @@ function setting(settings: any[], pick: (settings: any) => unknown): string | un
 
 // The first version of each family that runs with the 1M window without a `[1m]`
 // suffix (https://code.claude.com/docs/en/model-config, "Extended context", 2026-12-28).
-const LARGE_SINCE: Record<string, number> = { fable: 0, opus: 407, sonnet: 500, haiku: 505 };
+const LARGE_SINCE: Record<string, number> = { fable: 0, mythos: 0, opus: 407, sonnet: 500, haiku: 505 };
+
+// The families an alias can run as; `[1m]` on it counts for those (same page, "Model aliases").
+const ALIASES: Record<string, string[]> = {
+  opus: ["opus"], best: ["opus"], sonnet: ["sonnet"], opusplan: ["opus", "sonnet"], default: ["opus", "sonnet"],
+};
 
 /** Family and version of a Claude model id: "claude-opus-4-8" is opus 408; a date is no minor version. */
 function modelVersion(id: string | undefined): { family: string; version: number } | undefined {
-  const m = id?.match(/claude-(fable|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?!\d)/);
+  const m = id?.match(/claude-(fable|mythos|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?!\d)/);
   return m ? { family: m[1]!, version: Number(m[2]) * 100 + Number(m[3] ?? 0) } : undefined;
 }
 
 const isClaude = (id: string | undefined) => !!modelVersion(id) || /claude-(3|mythos)/.test(id ?? "");
+
+const bare = (s: unknown) => (typeof s === "string" ? s.replace(/\[1m\]$/i, "") : undefined);
 
 /**
  * The Claude model Claude Code takes `id` for: the one a `modelOverrides` entry maps to it,
  * or that a `modelPicker` row says it behaves as; else `id` itself. `[1m]` is no part of an id.
  */
 function claudeModel(id: string | undefined, settings: any[]): string | undefined {
-  const bare = (s: unknown) => (typeof s === "string" ? s.replace(/\[1m\]$/i, "") : undefined);
   const wanted = bare(id);
   if (!wanted) return id;
   // Entries merge over the files, the nearest file's winning.
@@ -188,20 +194,27 @@ function windowOf(model: string | undefined, project: string, session: string): 
   const named = env("ANTHROPIC_MODEL") ?? setting(settings, (s) => s.model);
   const configured = claudeModel(named, settings);
   const off = on("CLAUDE_CODE_DISABLE_1M_CONTEXT");
+  const large = !off && /\[1m\]/i.test(named ?? "");
+  const cap = Number(env("CLAUDE_CODE_MAX_CONTEXT_TOKENS")?.replace(/_/g, ""));
+  const capped = { limit: cap, declared: true };
+  const hasCap = cap > 0 && Number.isFinite(cap);
+
+  // An id Claude Code doesn't know has 1M (since v2.1.323) or the cap, which its own `[1m]` overrules.
+  if (!isClaude(actual)) {
+    if (hasCap && (on("DISABLE_COMPACT") || !(large && bare(named) === model))) return capped;
+    return { limit: off ? SMALL_WINDOW : LARGE_WINDOW };
+  }
+  // For a model it knows, the cap counts only with compaction off.
+  if (hasCap && on("DISABLE_COMPACT")) return capped;
+
   // The suffix is on the configured model, which counts only when it is the one recorded
-  // here: the same version, or for an alias ("opus[1m]") the same family.
+  // here: the same version, or for an alias ("opus[1m]") a family it runs as.
   const exact = modelVersion(configured);
-  const family = configured?.match(/fable|opus|sonnet|haiku/)?.[0];
   const same = exact
     ? exact.family === recorded?.family && exact.version === recorded.version
-    : !recorded || !family || family === recorded.family;
-  const suffixed = !off && same && /\[1m\]/i.test(named ?? "");
-
-  // For a model Claude Code knows, the cap counts only with compaction off.
-  const cap = Number(env("CLAUDE_CODE_MAX_CONTEXT_TOKENS")?.replace(/_/g, ""));
-  if (cap > 0 && Number.isFinite(cap) && (isClaude(actual) ? on("DISABLE_COMPACT") : !suffixed)) return { limit: cap, declared: true };
-  const native = recorded && recorded.version >= LARGE_SINCE[recorded.family]!;
-  return { limit: !off && (native || suffixed) ? LARGE_WINDOW : SMALL_WINDOW };
+    : ALIASES[bare(named)?.toLowerCase() ?? ""]?.includes(recorded?.family ?? "");
+  const native = recorded ? recorded.version >= LARGE_SINCE[recorded.family]! : /claude-mythos/.test(actual ?? "");
+  return { limit: !off && (native || (large && same)) ? LARGE_WINDOW : SMALL_WINDOW };
 }
 
 const PROJECTS = join(claudeDir(), "projects");

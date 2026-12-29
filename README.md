@@ -271,9 +271,9 @@ compact the prompt shrinks and `cache_read` drops with it. Between a compact and
 next reply there is no such message yet, so usage is indeterminate.
 
 The window size appears nowhere in the transcript, so it comes from the model the
-session recorded: 1M for the ones Claude Code runs that way by default (Fable, Opus 4.7
-and later, Sonnet 5 and later, Haiku 5.5; not with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`
-in the environment or a settings file),
+session recorded: 1M for the ones Claude Code runs that way by default (Fable, Mythos, Opus 4.7
+and later, Sonnet 5 and later, Haiku 5.5, and any model it doesn't know; not with
+`CLAUDE_CODE_DISABLE_1M_CONTEXT=1` in the environment or a settings file),
 and for the others 200k, or 1M when the configured model is that one with a `[1m]`
 suffix. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is followed where Claude Code follows it: for a
 model it doesn't know, or with `DISABLE_COMPACT=1`. A gateway's own model id counts as the Claude

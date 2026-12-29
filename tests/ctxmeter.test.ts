@@ -22,20 +22,28 @@ test.concurrent("--threshold: applied to --all, and refused when it isn't a numb
 
 test.concurrent("the window is the recorded model's; [1m] counts for the model it configures, nearest settings first", () =>
   sandbox(async ({ home, put, tool }) => {
-    const models = ["claude-opus-5-6", "claude-opus-4-8", "claude-fable-5-2", "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-6", "claude-haiku-4-5-20251001", "claude-sonnet-4-20250514"];
+    const models = ["claude-opus-5-6", "claude-opus-4-8", "claude-fable-5-2", "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-6", "claude-haiku-4-5-20251001", "claude-sonnet-4-20250514", "claude-3-5-sonnet-20241022", "claude-mythos-5-2", "claude-mythos-preview", "claude-sonnet-4-6"];
     for (const m of models) await put(`.claude/projects/p/${m}.jsonl`, lines(reply(m, 150_000)));
     const limits = async (env = {}, cwd = home) => {
       const all: { model: string; limit: number }[] = JSON.parse((await tool("ctxmeter", ["--all", "--json"], env, cwd)).out);
       return models.map((m) => all.find((c) => c.model === m)!.limit / 1000);
     };
-    expect(await limits()).toEqual([1000, 1000, 1000, 1000, 1000, 200, 200, 200]);
+    expect(await limits()).toEqual([1000, 1000, 1000, 1000, 1000, 200, 200, 200, 200, 1000, 1000, 200]);
     expect(await limits({ CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" })).toEqual(models.map(() => 200));
     await put(".claude/settings.json", '{"model":"opus[1m]","env":{"CLAUDE_CODE_DISABLE_1M_CONTEXT":"true"}}');
     expect(await limits()).toEqual(models.map(() => 200)); // a plain terminal has it from the file alone
     await put(".claude/settings.json", '{"model":"opus[1m]"}');
-    expect(await limits()).toEqual([1000, 1000, 1000, 1000, 1000, 1000, 200, 200]);
+    expect(await limits()).toEqual([1000, 1000, 1000, 1000, 1000, 1000, 200, 200, 200, 1000, 1000, 200]);
+    // What each configured name makes of Opus 4.6, Haiku 4.5 and Sonnet 4.6.
+    for (const [name, want] of Object.entries({
+      "opusplan[1m]": [1000, 200, 1000], "best[1m]": [1000, 200, 200], "default[1m]": [1000, 200, 1000], "sonnet[1m]": [200, 200, 1000],
+      "my-gateway-opus[1m]": [200, 200, 200], "claude-3-5-sonnet-20241022[1m]": [200, 200, 200],
+    })) {
+      const got = await limits({ ANTHROPIC_MODEL: name });
+      expect([name, got[5], got[6], got[11]]).toEqual([name, ...want]);
+    }
     await put("repo/.claude/settings.local.json", '{"model":"claude-opus-4-6"}');
-    expect(await limits({}, join(home, "repo"))).toEqual([1000, 1000, 1000, 1000, 1000, 200, 200, 200]);
+    expect(await limits({}, join(home, "repo"))).toEqual([1000, 1000, 1000, 1000, 1000, 200, 200, 200, 200, 1000, 1000, 200]);
   }));
 
 test.concurrent("settings are the session's project's, wherever ctxmeter runs", () =>
@@ -114,9 +122,15 @@ test.concurrent("a window named by the configuration: an exact [1m] model, and t
     const cap = { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "160_000" };
     expect(await limits(cap)).toEqual([200, 1000, 160]); // a known model keeps its own unless compaction is off
     expect(await limits({ ...cap, DISABLE_COMPACT: "1" })).toEqual([160, 160, 160]); // and using more than a cap doesn't lift it
-    expect(await limits({ ANTHROPIC_MODEL: "claude-opus-4-6[1m]" })).toEqual([1000, 1000, 200]);
+    expect(await limits({ ANTHROPIC_MODEL: "claude-opus-4-6[1m]" })).toEqual([1000, 1000, 1000]);
+    // An id Claude Code doesn't know has 1M; only its own [1m] overrules a cap, and only with 1M on.
+    expect(await limits({ ...cap, ANTHROPIC_MODEL: "gateway-model[1m]" })).toEqual([200, 1000, 1000]);
+    expect(await limits({ ...cap, ANTHROPIC_MODEL: "gateway-model[1m]", CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" })).toEqual([200, 200, 160]);
+    expect(await limits({ CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" })).toEqual([200, 200, 200]);
     await put(".claude/settings.json", '{"model":"claude-opus-4-8[1m]"}');
-    expect(await limits()).toEqual([200, 1000, 200]);
+    expect(await limits()).toEqual([200, 1000, 1000]);
+    await put(".claude/settings.json", '{"model":"opus[1m]"}');
+    expect(await limits(cap)).toEqual([1000, 1000, 160]);
   }));
 
 test.concurrent("a gateway's id is sized as the Claude model the settings map it to", () =>
@@ -134,11 +148,11 @@ test.concurrent("a gateway's id is sized as the Claude model the settings map it
       return ["gw-old", "gw-new", "gw-row", "gw-self"].map((id) => all.find((c) => c.session === id)!.limit / 1000);
     };
     const cap = { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000" };
-    expect(await limits()).toEqual([200, 1000, 200, 200]);
+    expect(await limits()).toEqual([200, 1000, 200, 1000]);
     expect(await limits(cap)).toEqual([200, 1000, 200, 1000]); // only an unknown model has the cap with compaction on
     expect((await tool("ctxmeter", ["--session", "gw-old", "--threshold", "80"], cap)).code).toBe(1);
-    expect(await limits({ ANTHROPIC_MODEL: "claude-opus-4-6[1m]" })).toEqual([1000, 1000, 200, 200]);
-    expect(await limits({ ANTHROPIC_MODEL: "gw-row[1m]" })).toEqual([200, 1000, 1000, 200]);
+    expect(await limits({ ANTHROPIC_MODEL: "claude-opus-4-6[1m]" })).toEqual([1000, 1000, 200, 1000]);
+    expect(await limits({ ANTHROPIC_MODEL: "gw-row[1m]" })).toEqual([200, 1000, 1000, 1000]);
   }));
 
 test.concurrent("another session's environment says nothing about the others", () =>
