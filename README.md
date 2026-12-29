@@ -203,7 +203,8 @@ window percentages, so this is the only record of how they moved; `ccburn`
 lines it up against the transcripts. Extra-usage credits are logged too, as the
 running total the endpoint reports; it carries no reset time, so a total that
 drops between readings marks the start of a new billing month. The file trims itself to the last 35 days
-past 8MB; runs that overlap a trim keep their rows.
+past 8MB. Runs take turns to write it, by a lock on the empty `history.jsonl.lock` beside it, so a trim
+drops no other run's row, even if it is killed.
 
 JSON output and new history rows use snake_case keys. History's `at_ms` and
 `captured_at_ms` are Unix milliseconds. `resets_at` is ISO-8601 when provided. Weekly
@@ -270,7 +271,8 @@ and later, Sonnet 5 and later, Haiku 5.5; not with `CLAUDE_CODE_DISABLE_1M_CONTE
 in the environment or a settings file),
 and for the others 200k, or 1M when the configured model is that one with a `[1m]`
 suffix. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is followed where Claude Code follows it: for a
-model it doesn't know, or with `DISABLE_COMPACT=1`. These variables are read from the
+model it doesn't know, or with `DISABLE_COMPACT=1`. A gateway's own model id counts as the Claude
+model that `modelOverrides`, or `behavesAs` in the user settings' `modelPicker`, ties it to. These variables are read from the
 settings files, then from the environment, unless that belongs to another session. Settings are those of the project the session was started in (for a git
 worktree, local ones come from the main checkout), wherever `ctxmeter` runs. It self-corrects when observed usage exceeds it. Override with `--limit` or
 `CTXMETER_LIMIT`.
@@ -322,7 +324,7 @@ were asked, and the steepest hours.
   `ccmeter` history on disk, each hour also shows what the 5h and weekly windows
   read, and the default window starts at the weekly reset (the earliest one, when a
   gateway is metered besides the login; an hour then shows each one's readings by
-  name); without it, the last
+  name, and by credentials for one gateway used with several kinds); without it, the last
   7 days.
 - **Gemini** reads step usage and model names from local Antigravity CLI and
   desktop conversation databases under `~/.gemini/antigravity-cli` and
@@ -366,6 +368,7 @@ src/
   lib/dirs.ts      Claude Code's and Codex's directories, and their overrides
   lib/format.ts    color, utilization bars, percent / reset-time / money formatting
   lib/history.ts   the readings log ccmeter appends and ccburn reads
+  lib/sqlite.ts    bun's or node's SQLite
   lib/walk.ts      find/read *.jsonl and *.jsonl.zst (no bun Glob, so node works too)
   ccmeter.ts       subscription usage
   ctxmeter.ts      context-window usage
