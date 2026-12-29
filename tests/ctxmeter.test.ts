@@ -91,3 +91,38 @@ test.concurrent("a checkout outside HOME finds its transcript, and CLAUDE_CONFIG
     const env = { HOME: join(home, "user"), CLAUDE_CONFIG_DIR: join(home, "user/profile") };
     expect((await tool("ctxmeter", [], env, join(home, "work/repo/sub"))).out).toContain("350k / 1000k");
   }));
+
+test.concurrent("after /cd, the settings are the new project's even before its first reply", () =>
+  sandbox(async ({ home, put, tool }) => {
+    const slug = (dir: string) => join(home, dir).replace(/[^a-zA-Z0-9]/g, "-");
+    await put("new-home/.app/.claude/settings.json", '{"env":{"CLAUDE_CODE_DISABLE_1M_CONTEXT":"1"}}');
+    await put("old/x", "");
+    // Claude Code moves the transcript to the new project's folder; its last reply was in the old one.
+    await put(`.claude/projects/${slug("new-home/.app")}/moved.jsonl`, lines({ ...reply("claude-opus-5-6", 170_000), cwd: join(home, "old") }));
+    expect((await tool("ctxmeter", ["--session", "moved", "--threshold", "80"], {}, join(home, "old"))).code).toBe(1);
+  }));
+
+test.concurrent("a window named by the configuration: an exact [1m] model, and the context cap", () =>
+  sandbox(async ({ put, tool }) => {
+    for (const [id, model] of [["old", "claude-opus-4-6"], ["new", "claude-opus-5-6"], ["other", "gateway-model"]] as const)
+      await put(`.claude/projects/p/${id}.jsonl`, lines(reply(model, 170_000)));
+    const limits = async (env: Record<string, string> = {}) => {
+      const all: { session: string; limit: number }[] = JSON.parse((await tool("ctxmeter", ["--all", "--json"], env)).out);
+      return ["old", "new", "other"].map((id) => all.find((c) => c.session === id)!.limit / 1000);
+    };
+    const cap = { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "160_000" };
+    expect(await limits(cap)).toEqual([200, 1000, 160]); // a known model keeps its own unless compaction is off
+    expect(await limits({ ...cap, DISABLE_COMPACT: "1" })).toEqual([160, 160, 160]); // and using more than a cap doesn't lift it
+    expect(await limits({ ANTHROPIC_MODEL: "claude-opus-4-6[1m]" })).toEqual([1000, 1000, 200]);
+    await put(".claude/settings.json", '{"model":"claude-opus-4-8[1m]"}');
+    expect(await limits()).toEqual([200, 1000, 200]);
+  }));
+
+test.concurrent("another session's environment says nothing about the others", () =>
+  sandbox(async ({ put, tool }) => {
+    for (const id of ["mine", "theirs"]) await put(`.claude/projects/p/${id}.jsonl`, lines(reply("claude-opus-5-6", 170_000)));
+    const env = { CLAUDE_CODE_SESSION_ID: "mine", CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" };
+    const all: { session: string; limit: number }[] = JSON.parse((await tool("ctxmeter", ["--all", "--json"], env)).out);
+    expect(Object.fromEntries(all.map((c) => [c.session, c.limit]))).toEqual({ mine: 200_000, theirs: 1_000_000 });
+    expect((await tool("ctxmeter", ["--session", "theirs", "--threshold", "80"], env)).code).toBe(0);
+  }));

@@ -20,7 +20,7 @@
  */
 import { VERSION } from "./lib/version.ts";
 import { parseArgs } from "node:util";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { open, readFile, stat } from "node:fs/promises";
@@ -60,16 +60,35 @@ function sessionId(transcript: string): string {
 /** Claude Code's name for a directory under projects/. */
 const slugOf = (dir: string) => dir.replace(/[^a-zA-Z0-9]/g, "-");
 
+/** The directory below `dir` whose slug is `slug`, without the leading "-". */
+function dirOfSlug(slug: string, dir = "/"): string | undefined {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return undefined;
+  }
+  for (const name of names) {
+    const s = slugOf(name);
+    if (s === slug) return join(dir, name);
+    const found = slug.startsWith(`${s}-`) ? dirOfSlug(slug.slice(s.length + 1), join(dir, name)) : undefined;
+    if (found) return found;
+  }
+  return undefined;
+}
+
 /**
- * The directory a session was started in, whose settings it runs with: the parent of
- * the last recorded cwd (the session may have moved since) that its transcript's
- * folder is named after.
+ * The session's project, whose settings it runs with: the directory its transcript's
+ * folder is named after. A `cd` in the session's shell changes the recorded cwd, not
+ * the project, so that is usually the last cwd or a parent of it. `/cd` does change the
+ * project and moves the transcript there, with an older cwd until the next reply; then
+ * the folder's name is looked up on disk.
  */
 function projectDir(transcript: string, cwd: string): string {
   const slug = basename(dirname(transcript));
   for (let dir = cwd; ; dir = dirname(dir)) {
     if (slugOf(dir) === slug) return dir;
-    if (dir === dirname(dir)) return cwd;
+    if (dir === dirname(dir)) return (slug.startsWith("-") && dirOfSlug(slug.slice(1))) || cwd;
   }
 }
 
@@ -118,20 +137,44 @@ function setting(files: string[], pick: (settings: any) => unknown): string | un
 // suffix (https://code.claude.com/docs/en/model-config, "Extended context", 2026-12-28).
 const LARGE_SINCE: Record<string, number> = { fable: 0, opus: 407, sonnet: 500, haiku: 505 };
 
-/** The context window of a session that recorded `model` and was started in `project`. */
-function windowOf(model: string | undefined, project: string): number {
+/** Family and version of a Claude model id: "claude-opus-4-8" is opus 408; a date is no minor version. */
+function modelVersion(id: string | undefined): { family: string; version: number } | undefined {
+  const m = id?.match(/claude-(fable|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?!\d)/);
+  return m ? { family: m[1]!, version: Number(m[2]) * 100 + Number(m[3] ?? 0) } : undefined;
+}
+
+/**
+ * The context window Claude Code gives a session that recorded `model` and runs in
+ * `project`, by the rules of https://code.claude.com/docs/en/model-config. `declared`:
+ * the user named the size, so usage above it doesn't prove it wrong.
+ */
+function windowOf(model: string | undefined, project: string, session: string): { limit: number; declared?: boolean } {
   const files = settingsFiles(project);
-  // Claude Code puts a settings file's `env` over the shell's; a plain terminal has only the file.
-  const off = setting(files, (s) => s.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT) ?? process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
-  if (/^(1|true|yes|on)$/i.test(off ?? "")) return SMALL_WINDOW;
-  // "claude-opus-4-8" is 408; the date in "claude-sonnet-4-20250514" is no minor version.
-  const m = model?.match(/claude-(fable|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?!\d)/);
-  const version = m ? Number(m[2]) * 100 + Number(m[3] ?? 0) : 0;
-  if (m && version >= LARGE_SINCE[m[1]!]!) return LARGE_WINDOW;
-  // The suffix is on the configured model, which counts only when it is the one recorded here.
-  const configured = setting(files, (s) => s.model);
+  // Claude Code puts a settings file's `env` over the shell's. This process's environment
+  // is the shell's too, unless it was inherited from another session.
+  const caller = process.env.CLAUDE_CODE_SESSION_ID;
+  const env = (name: string) =>
+    setting(files, (s) => s.env?.[name]) ?? (!caller || caller === session ? process.env[name] : undefined);
+  const on = (name: string) => /^(1|true|yes|on)$/i.test(env(name) ?? "");
+
+  const recorded = modelVersion(model);
+  const configured = env("ANTHROPIC_MODEL") ?? setting(files, (s) => s.model);
+  const off = on("CLAUDE_CODE_DISABLE_1M_CONTEXT");
+  // The suffix is on the configured model, which counts only when it is the one recorded
+  // here: the same version, or for an alias ("opus[1m]") the same family.
+  const exact = modelVersion(configured);
   const family = configured?.match(/fable|opus|sonnet|haiku/)?.[0];
-  return configured?.includes("[1m]") && (!m || !family || family === m[1]) ? LARGE_WINDOW : SMALL_WINDOW;
+  const same = exact
+    ? exact.family === recorded?.family && exact.version === recorded.version
+    : !recorded || !family || family === recorded.family;
+  const suffixed = !off && same && /\[1m\]/i.test(configured ?? "");
+
+  // For a model Claude Code knows, the cap counts only with compaction off.
+  const cap = Number(env("CLAUDE_CODE_MAX_CONTEXT_TOKENS")?.replace(/_/g, ""));
+  const known = recorded || /claude-(3|mythos)/.test(model ?? "");
+  if (cap > 0 && Number.isFinite(cap) && (known ? on("DISABLE_COMPACT") : !suffixed)) return { limit: cap, declared: true };
+  const native = recorded && recorded.version >= LARGE_SINCE[recorded.family]!;
+  return { limit: !off && (native || suffixed) ? LARGE_WINDOW : SMALL_WINDOW };
 }
 
 const PROJECTS = join(claudeDir(), "projects");
@@ -256,8 +299,11 @@ function scan(text: string, transcript: string, limitOverride?: number): Ctx {
     const usedWithOutput = used + (u.output_tokens ?? 0);
 
     // A window we thought was 200k but that holds >200k was always the big one.
-    let limit = limitOverride ?? windowOf(model, rec.cwd ? projectDir(transcript, rec.cwd) : process.cwd());
-    const inferredLimit = !limitOverride && usedWithOutput > limit;
+    const window = limitOverride
+      ? { limit: limitOverride, declared: true }
+      : windowOf(model, rec.cwd ? projectDir(transcript, rec.cwd) : process.cwd(), sessionId(transcript));
+    let limit = window.limit;
+    const inferredLimit = !window.declared && usedWithOutput > limit;
     if (inferredLimit) limit = LARGE_WINDOW;
 
     return {
