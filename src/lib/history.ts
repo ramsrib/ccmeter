@@ -8,7 +8,7 @@
 //   $CCMETER_HISTORY, else $XDG_STATE_HOME/ccmeter/history.jsonl
 //   (~/.local/state/ccmeter/history.jsonl). CCMETER_NO_HISTORY=1 turns it off.
 
-import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, rename, rm, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { stringifyJson } from "./json.ts";
@@ -22,9 +22,12 @@ export interface HistoryWindow {
 export interface HistoryEntry {
   at: number; // epoch ms of the reading
   claude?: {
-    configDir?: string; // the login it was read with (claudeProfile); absent: the default one
-    config_dir?: string;
-    route?: { baseUrl: string; auth: string }; // absent: the Keychain login
+    // The login it was read with (claudeLogin). Rows from before 2026-12-29 don't say.
+    configDir?: string | null;
+    configBase?: string;
+    config_dir?: string | null;
+    config_base?: string;
+    route?: { baseUrl: string; base_url?: string; auth: string }; // absent: the Keychain login
     plan?: string;
     fiveHour?: HistoryWindow;
     five_hour?: HistoryWindow;
@@ -58,16 +61,61 @@ export function historyPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(state, "ccmeter", "history.jsonl");
 }
 
-/** Append one reading. Never throws: a meter that can't write history still meters. */
-export async function appendHistory(entry: HistoryEntry): Promise<void> {
-  if (process.env.CCMETER_NO_HISTORY === "1" || (!entry.claude && !entry.codex && !entry.gemini)) return;
-  const path = historyPath();
+/**
+ * Add rows to the file at `path`, without a lock: a run never waits for another one.
+ * If a trim replaced the file meanwhile, it may have missed the rows, so they are
+ * added again; a row that is there twice reads the same as once.
+ */
+async function append(path: string, rows: string | Uint8Array): Promise<void> {
+  for (let tries = 0; tries < 10; tries++) {
+    const file = await open(path, "a");
+    try {
+      await file.appendFile(rows);
+      if ((await file.stat()).ino === (await stat(path)).ino) return;
+    } finally {
+      await file.close();
+    }
+  }
+}
+
+async function readFrom(file: FileHandle, start: number): Promise<Buffer> {
+  const buf = Buffer.alloc((await file.stat()).size - start);
+  let n = 0;
+  while (n < buf.length) {
+    const { bytesRead } = await file.read(buf, n, buf.length - n, start + n);
+    if (!bytesRead) break;
+    n += bytesRead;
+  }
+  return buf.subarray(0, n);
+}
+
+const STALE_TRIM_MS = 10 * 60_000;
+
+/**
+ * Drop the rows older than KEEP_MS. The new file is written beside the old one, which
+ * also keeps other runs from trimming, and renamed over it in one step. Rows added to
+ * the old file until then are carried over; later ones notice (see append).
+ */
+async function trim(link: string): Promise<void> {
+  const path = await realpath(link); // a symlinked history stays one
+  const next = `${path}.trim`;
+  let out: FileHandle;
   try {
-    await mkdir(dirname(path), { recursive: true });
-    await appendFile(path, stringifyJson(entry) + "\n");
-    if ((await stat(path)).size > MAX_BYTES) {
+    out = await open(next, "wx", (await stat(path)).mode & 0o777);
+  } catch {
+    // Another run is at it, or died at it: then the next run can.
+    if (Date.now() - (await stat(next)).mtimeMs > STALE_TRIM_MS) await rm(next, { force: true });
+    return;
+  }
+  let mine = true;
+  try {
+    const old = await open(path, "r");
+    try {
+      const all = await readFrom(old, 0);
+      if (all.length <= MAX_BYTES) return; // trimmed by another run just before
+      const end = all.lastIndexOf(10) + 1;
       const cutoff = Date.now() - KEEP_MS;
-      const kept = (await readFile(path, "utf8")).split("\n").filter((line) => {
+      const kept = all.toString("utf8", 0, end).split("\n").filter((line) => {
         try {
           const row = JSON.parse(line);
           return (row.at_ms ?? row.at) >= cutoff;
@@ -75,8 +123,30 @@ export async function appendHistory(entry: HistoryEntry): Promise<void> {
           return false;
         }
       });
-      await writeFile(path, kept.join("\n") + "\n");
+      await out.writeFile(kept.map((line) => line + "\n").join(""));
+      mine = (await out.stat()).ino === (await stat(next)).ino; // not cleared as stale meanwhile
+      if (!mine) return;
+      await rename(next, path);
+      mine = false;
+      const late = await readFrom(old, end);
+      if (late.length) await append(path, late);
+    } finally {
+      await old.close();
     }
+  } finally {
+    await out.close();
+    if (mine) await rm(next, { force: true });
+  }
+}
+
+/** Append one reading. Never throws: a meter that can't write history still meters. */
+export async function appendHistory(entry: HistoryEntry): Promise<void> {
+  if (process.env.CCMETER_NO_HISTORY === "1" || (!entry.claude && !entry.codex && !entry.gemini)) return;
+  const path = historyPath();
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await append(path, stringifyJson(entry) + "\n");
+    if ((await stat(path)).size > MAX_BYTES) await trim(path);
   } catch {
     // read-only home, full disk: skip
   }

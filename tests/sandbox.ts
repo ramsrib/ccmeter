@@ -1,5 +1,4 @@
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 export const REPO = join(import.meta.dir, "..");
@@ -17,9 +16,9 @@ export interface Sandbox {
   tool: (name: string, args: string[], env?: Record<string, string>, cwd?: string) => Promise<{ code: number; out: string; err: string }>;
 }
 
-/** A temporary HOME with stand-ins for the Keychain tools, removed afterwards. */
+/** A temporary HOME (in /tmp: a Unix socket's path must be short) with stand-ins for the Keychain tools, removed afterwards. */
 export async function sandbox(body: (s: Sandbox) => Promise<void>): Promise<void> {
-  const home = await realpath(await mkdtemp(join(tmpdir(), "ccmeter-sandbox-")));
+  const home = await realpath(await mkdtemp("/tmp/ccmeter-"));
   const put: Sandbox["put"] = async (path, data, mode) => {
     const dest = join(home, path);
     await mkdir(dirname(dest), { recursive: true });
