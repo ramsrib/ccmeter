@@ -119,16 +119,22 @@ function settingsFiles(project: string): string[] {
   ];
 }
 
-/** The first value `pick` finds in the settings files. */
-function setting(files: string[], pick: (settings: any) => unknown): string | undefined {
-  for (const p of files) {
-    if (!existsSync(p)) continue;
+/** What's in the settings files, in their order; {} for one that is missing or malformed. */
+function readSettings(files: string[]): any[] {
+  return files.map((p) => {
     try {
-      const value = pick(JSON.parse(readFileSync(p, "utf8")));
-      if (value != null) return String(value);
+      return JSON.parse(readFileSync(p, "utf8")) ?? {};
     } catch {
-      // unreadable / malformed — fall through to the next
+      return {};
     }
+  });
+}
+
+/** The first value `pick` finds in the settings. */
+function setting(settings: any[], pick: (settings: any) => unknown): string | undefined {
+  for (const s of settings) {
+    const value = pick(s);
+    if (value != null) return String(value);
   }
   return undefined;
 }
@@ -143,22 +149,44 @@ function modelVersion(id: string | undefined): { family: string; version: number
   return m ? { family: m[1]!, version: Number(m[2]) * 100 + Number(m[3] ?? 0) } : undefined;
 }
 
+const isClaude = (id: string | undefined) => !!modelVersion(id) || /claude-(3|mythos)/.test(id ?? "");
+
+/**
+ * The Claude model Claude Code takes `id` for: the one a `modelOverrides` entry maps to it,
+ * or that a `modelPicker` row says it behaves as; else `id` itself. `[1m]` is no part of an id.
+ */
+function claudeModel(id: string | undefined, settings: any[]): string | undefined {
+  const bare = (s: unknown) => (typeof s === "string" ? s.replace(/\[1m\]$/i, "") : undefined);
+  const wanted = bare(id);
+  if (!wanted) return id;
+  // Entries merge over the files, the nearest file's winning.
+  const overrides = Object.assign({}, ...settings.map((s) => s.modelOverrides).reverse());
+  const mapped = Object.keys(overrides).find((model) => isClaude(model) && bare(overrides[model]) === wanted);
+  if (mapped) return mapped;
+  // Of these files Claude Code reads the picker from the user's only, the last one.
+  const rows = settings.at(-1)?.modelPicker?.options;
+  const behavesAs = Array.isArray(rows) ? rows.find((row) => bare(row?.model) === wanted)?.behavesAs : undefined;
+  return isClaude(behavesAs) ? behavesAs : id;
+}
+
 /**
  * The context window Claude Code gives a session that recorded `model` and runs in
  * `project`, by the rules of https://code.claude.com/docs/en/model-config. `declared`:
  * the user named the size, so usage above it doesn't prove it wrong.
  */
 function windowOf(model: string | undefined, project: string, session: string): { limit: number; declared?: boolean } {
-  const files = settingsFiles(project);
+  const settings = readSettings(settingsFiles(project));
   // Claude Code puts a settings file's `env` over the shell's. This process's environment
   // is the shell's too, unless it was inherited from another session.
   const caller = process.env.CLAUDE_CODE_SESSION_ID;
   const env = (name: string) =>
-    setting(files, (s) => s.env?.[name]) ?? (!caller || caller === session ? process.env[name] : undefined);
+    setting(settings, (s) => s.env?.[name]) ?? (!caller || caller === session ? process.env[name] : undefined);
   const on = (name: string) => /^(1|true|yes|on)$/i.test(env(name) ?? "");
 
-  const recorded = modelVersion(model);
-  const configured = env("ANTHROPIC_MODEL") ?? setting(files, (s) => s.model);
+  const actual = claudeModel(model, settings);
+  const recorded = modelVersion(actual);
+  const named = env("ANTHROPIC_MODEL") ?? setting(settings, (s) => s.model);
+  const configured = claudeModel(named, settings);
   const off = on("CLAUDE_CODE_DISABLE_1M_CONTEXT");
   // The suffix is on the configured model, which counts only when it is the one recorded
   // here: the same version, or for an alias ("opus[1m]") the same family.
@@ -167,12 +195,11 @@ function windowOf(model: string | undefined, project: string, session: string): 
   const same = exact
     ? exact.family === recorded?.family && exact.version === recorded.version
     : !recorded || !family || family === recorded.family;
-  const suffixed = !off && same && /\[1m\]/i.test(configured ?? "");
+  const suffixed = !off && same && /\[1m\]/i.test(named ?? "");
 
   // For a model Claude Code knows, the cap counts only with compaction off.
   const cap = Number(env("CLAUDE_CODE_MAX_CONTEXT_TOKENS")?.replace(/_/g, ""));
-  const known = recorded || /claude-(3|mythos)/.test(model ?? "");
-  if (cap > 0 && Number.isFinite(cap) && (known ? on("DISABLE_COMPACT") : !suffixed)) return { limit: cap, declared: true };
+  if (cap > 0 && Number.isFinite(cap) && (isClaude(actual) ? on("DISABLE_COMPACT") : !suffixed)) return { limit: cap, declared: true };
   const native = recorded && recorded.version >= LARGE_SINCE[recorded.family]!;
   return { limit: !off && (native || suffixed) ? LARGE_WINDOW : SMALL_WINDOW };
 }

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { lines, sandbox } from "./sandbox.ts";
 
@@ -116,6 +117,28 @@ test.concurrent("a window named by the configuration: an exact [1m] model, and t
     expect(await limits({ ANTHROPIC_MODEL: "claude-opus-4-6[1m]" })).toEqual([1000, 1000, 200]);
     await put(".claude/settings.json", '{"model":"claude-opus-4-8[1m]"}');
     expect(await limits()).toEqual([200, 1000, 200]);
+  }));
+
+test.concurrent("a gateway's id is sized as the Claude model the settings map it to", () =>
+  sandbox(async ({ home, put, tool }) => {
+    for (const id of ["gw-old", "gw-new", "gw-row", "gw-self"]) await put(`.claude/projects/p/${id}.jsonl`, lines({ ...reply(id, 170_000), cwd: home }));
+    await put("repo/.claude/settings.json", '{"modelOverrides":{"claude-opus-4-6":"gw-old"}}');
+    await put(".claude/settings.json", JSON.stringify({
+      modelOverrides: { "claude-opus-4-6": "gw-elsewhere", "claude-opus-4-8": "gw-new", "gw-self": "gw-self" },
+      modelPicker: { options: [{ model: "gw-row", behavesAs: "claude-sonnet-4-6" }] },
+    }));
+    await put(`.claude/projects/${join(home, "repo").replace(/[^a-zA-Z0-9]/g, "-")}/gw-old.jsonl`, lines({ ...reply("gw-old", 170_000), cwd: join(home, "repo") }));
+    await rm(join(home, ".claude/projects/p/gw-old.jsonl"));
+    const limits = async (env: Record<string, string> = {}) => {
+      const all: { session: string; limit: number }[] = JSON.parse((await tool("ctxmeter", ["--all", "--json"], env)).out);
+      return ["gw-old", "gw-new", "gw-row", "gw-self"].map((id) => all.find((c) => c.session === id)!.limit / 1000);
+    };
+    const cap = { CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000" };
+    expect(await limits()).toEqual([200, 1000, 200, 200]);
+    expect(await limits(cap)).toEqual([200, 1000, 200, 1000]); // only an unknown model has the cap with compaction on
+    expect((await tool("ctxmeter", ["--session", "gw-old", "--threshold", "80"], cap)).code).toBe(1);
+    expect(await limits({ ANTHROPIC_MODEL: "claude-opus-4-6[1m]" })).toEqual([1000, 1000, 200, 200]);
+    expect(await limits({ ANTHROPIC_MODEL: "gw-row[1m]" })).toEqual([200, 1000, 1000, 200]);
   }));
 
 test.concurrent("another session's environment says nothing about the others", () =>
