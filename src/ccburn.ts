@@ -732,15 +732,15 @@ function build(
       for (const { at, claude } of history) {
         if (!claude || !inHour(at)) continue;
         const url = claude.route?.base_url ?? claude.route?.baseUrl;
-        const auth = claude.route?.auth;
+        const { auth, account } = claude.route ?? {};
         const name = claude.config_dir === undefined ? "unknown login" : url ? `via ${url.replace(/^https?:\/\//, "")}` : "login";
-        const key = claude.config_dir === undefined ? "" : JSON.stringify([url, auth]);
-        const route = routes.get(key) ?? { name, full: `via ${url} (${auth})`, entries: [] };
+        const key = claude.config_dir === undefined ? "" : JSON.stringify([url, auth, account]);
+        const route = routes.get(key) ?? { name, full: `via ${url} (${[auth, account].filter(Boolean).join(" ")})`, entries: [] };
         route.entries.push(claude);
         routes.set(key, route);
       }
       const parts = [...routes.values()].flatMap(({ name: short, full, entries: es }) => {
-        // In full where two would read the same: one gateway, two kinds of credentials.
+        // In full where two would read the same: one gateway, several credentials or accounts.
         const name = [...routes.values()].filter((r) => r.name === short).length > 1 ? full : short;
         const five = es.map((e) => (e!.five_hour ?? e!.fiveHour)?.pct).filter((x): x is number => x != null);
         const week = es.map((e) => e!.weekly?.pct).filter((x): x is number => x != null);
@@ -955,14 +955,15 @@ async function main() {
     const [from, why] = shown.map(startOf).sort((a, b) => a[0] - b[0])[0]!;
     const inWeek = (x: { t: number; account?: string }) => x.t >= (starts.get(x.account ?? "") ?? from);
     const spends = scanned.filter(inWeek);
-    // One meter per account: with several, each account's rises are split
-    // over its own calls only, and calls with no account (gateway, old
-    // rollouts) can't be placed on either meter. Allocate over everything
-    // scanned, so a rise that spans the start is shared with the calls before it.
-    for (const a of accounts.length ? accounts : [""]) {
-      const on = (x: { account?: string }) => x.account === a || (accounts.length < 2 && !x.account);
-      allocatePoints(scanned.filter(on), codexData.readings.filter((r) => r.t >= scanFrom && on(r)));
-    }
+    // One meter per account: each account's rises are split over its own calls
+    // only. Calls and readings with no account (gateway, old rollouts) are the
+    // account's when only one is known; otherwise, even if just one has run this
+    // week, they can't be placed on any. Allocate over everything scanned, so a
+    // rise that spans the start is shared with the calls before it.
+    const meters = accounts.length ? accounts : [""];
+    const on = (a: string, x: { account?: string }) => (x.account ?? "") === a || (known.length < 2 && !x.account);
+    for (const a of meters)
+      allocatePoints(scanned.filter((s) => on(a, s)), codexData.readings.filter((r) => r.t >= scanFrom && on(a, r)));
     // Filter after allocating: points are split across every call in a window.
     const kept = spends.filter(ofModel);
     reports.push(
@@ -974,7 +975,7 @@ async function main() {
         why,
         values.by!,
         top,
-        codexData.readings.filter(inWeek),
+        codexData.readings.filter((r) => inWeek(r) && meters.some((a) => on(a, r))),
         history,
         values.model,
         codexData.plans,

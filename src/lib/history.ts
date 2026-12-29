@@ -8,6 +8,7 @@
 //   $CCMETER_HISTORY, else $XDG_STATE_HOME/ccmeter/history.jsonl
 //   (~/.local/state/ccmeter/history.jsonl). CCMETER_NO_HISTORY=1 turns it off.
 
+import { createHmac, randomBytes } from "node:crypto";
 import { appendFile, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -29,7 +30,8 @@ export interface HistoryEntry {
     configBase?: string;
     config_dir?: string | null;
     config_base?: string;
-    route?: { baseUrl: string; base_url?: string; auth: string }; // absent: the Keychain login
+    // Absent: the Keychain login. `account` (keyedHash) differs between two accounts at one address.
+    route?: { baseUrl: string; base_url?: string; auth: string; account?: string };
     plan?: string;
     fiveHour?: HistoryWindow;
     five_hour?: HistoryWindow;
@@ -107,8 +109,30 @@ async function trim(path: string): Promise<void> {
   }
 }
 
-/** Append one reading. Never throws: a meter that can't write history still meters. */
-export async function appendHistory(entry: HistoryEntry): Promise<void> {
+/**
+ * A short name for `secret` that says nothing about it: hashed with a random key that is
+ * made once, under the lock, and stays beside the history. Undefined when there's no key.
+ */
+async function keyedHash(secret: string, path: string, locked: boolean): Promise<string | undefined> {
+  const file = `${path}.key`;
+  try {
+    let key = await readFile(file).catch(() => undefined);
+    if (key?.length !== 32) {
+      if (!locked) return undefined;
+      key = randomBytes(32);
+      await writeFile(file, key, { mode: 0o600 });
+    }
+    return createHmac("sha256", key).update(secret).digest("hex").slice(0, 8);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Append one reading; `account` is what identifies the account behind Claude's route, secrets
+ * included, and is kept as a keyed hash. Never throws: a meter that can't write history still meters.
+ */
+export async function appendHistory(entry: HistoryEntry, account?: string): Promise<void> {
   if (process.env.CCMETER_NO_HISTORY === "1" || (!entry.claude && !entry.codex && !entry.gemini)) return;
   try {
     const link = historyPath();
@@ -117,6 +141,9 @@ export async function appendHistory(entry: HistoryEntry): Promise<void> {
     const path = await realpath(link); // a symlinked history stays one, with one lock
     const held = lock(path);
     try {
+      const route = entry.claude?.route;
+      if (route && account)
+        entry = { ...entry, claude: { ...entry.claude, route: { ...route, account: await keyedHash(account, path, !!held) } } };
       // Without the lock (a stopped run has it, or there can't be one here) the row is still worth adding.
       await appendFile(path, stringifyJson(entry) + "\n");
       if (held && (await stat(path)).size > MAX_BYTES) await trim(path);

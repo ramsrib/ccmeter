@@ -64,7 +64,7 @@ test("ccmeter JSON and history keys", async () => {
       keys(row.codex, "captured_at_ms weekly");
       keys(row.gemini, "captured_at_ms groups");
       for (const value of [json, row]) {
-        keys(value.claude.route, "base_url auth");
+        keys(value.claude.route, value === json ? "base_url auth" : "base_url auth account"); // history only
         expect(value.claude.route.auth).toBe("api_key");
         keys(value.claude.five_hour, "pct resets_at");
         keys(value.claude.scoped[0], "label group window");

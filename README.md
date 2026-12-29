@@ -206,6 +206,11 @@ drops between readings marks the start of a new billing month. The file trims it
 past 8MB. Runs take turns to write it, by a lock on the empty `history.jsonl.lock` beside it, so a trim
 drops no other run's row, even if it is killed.
 
+A reading taken through `ANTHROPIC_*` also records its `route`. There, `account` tells two
+accounts at one address apart: a short hash of the credentials and of the organization the
+reply names. Its key is random, made on first use, and stays in `history.jsonl.key`; the
+credentials themselves are never written.
+
 JSON output and new history rows use snake_case keys. History's `at_ms` and
 `captured_at_ms` are Unix milliseconds. `resets_at` is ISO-8601 when provided. Weekly
 windows in `--json` also carry `week_gone_pct`, how much of the week has passed: `pct`
@@ -308,7 +313,8 @@ were asked, and the steepest hours.
   (`Codex (pro · 0c55ea7a)`). With more than one account in the window, each
   account's meter is its own series: its rises go only to its own turns, and
   the header lists each account's weekly range. By default each account's calls count
-  from the start of its own week.
+  from the start of its own week. Turns that name no account (old rollouts, a gateway)
+  take a share of the rises only when the scanned rollouts name no more than one account.
   An hour's `+N%` is what its turns caused; the `read` note beside it is what
   the snapshots taken in that hour said, which can lag the turns behind them.
   Alongside points, tokens are priced in USD at [OpenAI's standard API rates](https://developers.openai.com/api/docs/pricing)
@@ -324,7 +330,7 @@ were asked, and the steepest hours.
   `ccmeter` history on disk, each hour also shows what the 5h and weekly windows
   read, and the default window starts at the weekly reset (the earliest one, when a
   gateway is metered besides the login; an hour then shows each one's readings by
-  name, and by credentials for one gateway used with several kinds); without it, the last
+  name, and by credentials and `account` where one gateway has several); without it, the last
   7 days.
 - **Gemini** reads step usage and model names from local Antigravity CLI and
   desktop conversation databases under `~/.gemini/antigravity-cli` and

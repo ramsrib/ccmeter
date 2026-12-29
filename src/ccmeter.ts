@@ -274,8 +274,23 @@ async function getOAuthUsage(
   // A reply that says nothing about usage is no reading: --check would call it fine.
   if (!hasWindow(out) && !out.credits)
     return { ok: false, error: "the usage endpoint reported no usage windows", plan: plan };
-  if (route) out.route = { baseUrl: route.baseUrl, auth: routeAuth(route) };
+  if (route) out.route = routeInfo(route, res);
   return out;
+}
+
+/**
+ * What tells the account behind a route from another one at the same address: the
+ * environment's credentials, and the organization a reply names. It holds secrets, so it
+ * is kept off the usage that --json prints; the history keeps only a keyed hash.
+ */
+const routeAccounts = new WeakMap<object, string>();
+
+function routeInfo(route: ClaudeRoute, res: Response): NonNullable<ClaudeUsage["route"]> {
+  const info = { baseUrl: route.baseUrl, auth: routeAuth(route) };
+  // The login's own token isn't among them: it changes every few hours, and the row has its config_dir.
+  const parts = [route.authToken, route.apiKey, route.oauthToken, res.headers.get("anthropic-organization-id")];
+  if (parts.some(Boolean)) routeAccounts.set(info, JSON.stringify(parts));
+  return info;
 }
 
 /** The usage endpoint's payload (also what Claude Code's `get_usage` returns) as usage. */
@@ -490,7 +505,6 @@ function unifiedWindow(h: Headers, key: string): UsageWindow | undefined {
  * response headers at all.
  */
 async function getGatewayUsage(route: ClaudeRoute, loginToken?: string): Promise<ClaudeUsage> {
-  const routeInfo = { baseUrl: route.baseUrl, auth: routeAuth(route) };
   const host = new URL(route.baseUrl).host;
   const auth: Record<string, string> = {};
   if (route.authToken) auth.Authorization = `Bearer ${route.authToken}`;
@@ -534,7 +548,7 @@ async function getGatewayUsage(route: ClaudeRoute, loginToken?: string): Promise
       res = await probe(url, method);
     }
   } catch (e) {
-    return { ok: false, error: `${host}: request failed: ${(e as Error).message}`, route: routeInfo };
+    return { ok: false, error: `${host}: request failed: ${(e as Error).message}`, route: { baseUrl: route.baseUrl, auth: routeAuth(route) } };
   }
   const h = res.headers;
   const [fiveHour, weekly, fable, overage] = UNIFIED_WINDOWS.map((k) => unifiedWindow(h, k));
@@ -550,12 +564,12 @@ async function getGatewayUsage(route: ClaudeRoute, loginToken?: string): Promise
         "Either the gateway strips upstream response headers, or it isn't serving this model from a Claude subscription"
       : `POST /v1/messages (model ${PROBE_MODEL}) returned HTTP ${res.status} without anthropic-ratelimit-unified-* headers` +
         (body ? `: ${body}` : "");
-    return { ok: false, error: `${host}: ${why} (${DIRECT_HINT})`, route: routeInfo };
+    return { ok: false, error: `${host}: ${why} (${DIRECT_HINT})`, route: routeInfo(route, res) };
   }
   // The headers are all we came for; a body that errors on the way out is no reason to lose them.
   res.body?.cancel().catch(() => {});
 
-  const out: ClaudeUsage = { ok: true, fiveHour, weekly, route: routeInfo };
+  const out: ClaudeUsage = { ok: true, fiveHour, weekly, route: routeInfo(route, res) };
   if (fable) out.scoped = [{ label: "Fable", group: "weekly", window: { ...fable, resetsAt: null } }];
   if (overage && !h.get("anthropic-ratelimit-unified-overage-disabled-reason"))
     out.credits = { pct: overage.pct };
@@ -1544,7 +1558,7 @@ async function main() {
       : undefined,
     codex: codex?.ok ? { capturedAt: codex.capturedAt, fiveHour: codex.fiveHour, weekly: codex.weekly } : undefined,
     gemini: gemini?.ok ? { capturedAt: gemini.capturedAt, groups: gemini.groups } : undefined,
-  });
+  }, claude?.route && routeAccounts.get(claude.route));
   const anyRead = [claude, codex, gemini].some((u) => u?.ok);
 
   if (values.check) {
