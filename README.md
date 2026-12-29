@@ -158,7 +158,7 @@ ccmeter --no-color
   `codex app-server` (Codex's JSON-RPC mode for other programs). Nothing has to be
   running already. If that fails (codex missing or too old, logged out, offline),
   it falls back to the most recent rate-limit snapshot Codex wrote to its rollout
-  logs (`~/.codex/sessions/**/*.jsonl` and `*.jsonl.zst`), which is only as fresh
+  logs (`~/.codex/sessions/**/*.jsonl` and `*.jsonl.zst`, and `archived_sessions`), which is only as fresh
   as the last Codex turn on this machine, and says so (`· snapshot 4m ago`).
 
   The plan shows by the name Codex's own `/status` gives it (Pro 200, Business
@@ -172,7 +172,7 @@ ccmeter --no-color
   turn or quota. It takes about 2 s, against well under a second for the other
   providers, so a run never waits for it while it has something else to show. An
   agy reading under 5 minutes old (kept in `~/.local/state/ccmeter/gemini.json`)
-  is shown as is (`· read 2m ago`), and agy is asked again in the background once
+  is shown as is (`· read 2m ago`) unless one of its windows has reset since, and agy is asked again in the background once
   it is a minute old. Without one, ccmeter reads directly for this run and still
   asks agy in the background: it takes agy's OAuth token from the macOS Keychain
   (falling back to `~/.gemini/antigravity-cli/antigravity-oauth-token`; with
@@ -203,7 +203,7 @@ window percentages, so this is the only record of how they moved; `ccburn`
 lines it up against the transcripts. Extra-usage credits are logged too, as the
 running total the endpoint reports; it carries no reset time, so a total that
 drops between readings marks the start of a new billing month. The file trims itself to the last 35 days
-past 8MB.
+past 8MB; runs that overlap a trim keep their rows.
 
 JSON output and new history rows use snake_case keys. History's `at_ms` and
 `captured_at_ms` are Unix milliseconds. `resets_at` is ISO-8601 when provided. Weekly
@@ -216,14 +216,16 @@ A plain or `--json` run exits 1 only when none of the picked providers could be
 read, and 0 otherwise. To gate on quota, use `--check` (0 all under `--at`, 2 one
 at or over it, 3 a provider unreadable). A Codex snapshot with a window that has
 reset since it was taken counts as unreadable there: how full that window is now
-isn't known. Without a provider flag, Gemini counts
+isn't known. So does a Claude reply without a window, such as one with only credits. Without a provider flag, Gemini counts
 only where `agy` is installed.
 
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are followed in all three tools: they read that
 profile's login, sessions and settings instead of `~/.claude` and `~/.codex`. Claude
 Code ties a login to `CLAUDE_CONFIG_DIR` as written, so the history keeps it that way as
-`config_dir` (a relative one behind the folder it starts from, `/work/a/./profile`), and
-`ccburn` uses only readings taken with the same one: write it the same way for both. With
+`config_dir` (`null` when unset; for a relative one, `config_base` is the folder it starts
+from), and `ccburn` uses only readings taken with the same one: write it the same way for
+both. Rows from before `config_dir` was recorded don't say whose they are: `ccburn` shows
+them as `unknown login` and takes no weekly reset from them. With
 a relative one, Claude Code's own read finds a login in the Keychain but not one in a
 file, which only the direct read sees.
 
@@ -267,7 +269,9 @@ session recorded: 1M for the ones Claude Code runs that way by default (Fable, O
 and later, Sonnet 5 and later, Haiku 5.5; not with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`
 in the environment or a settings file),
 and for the others 200k, or 1M when the configured model is that one with a `[1m]`
-suffix. Settings are those of the project the session was started in (for a git
+suffix. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is followed where Claude Code follows it: for a
+model it doesn't know, or with `DISABLE_COMPACT=1`. These variables are read from the
+settings files, then from the environment, unless that belongs to another session. Settings are those of the project the session was started in (for a git
 worktree, local ones come from the main checkout), wherever `ctxmeter` runs. It self-corrects when observed usage exceeds it. Override with `--limit` or
 `CTXMETER_LIMIT`.
 
@@ -301,7 +305,8 @@ were asked, and the steepest hours.
   Each rollout also names its ChatGPT account and plan, shown in the header
   (`Codex (pro · 0c55ea7a)`). With more than one account in the window, each
   account's meter is its own series: its rises go only to its own turns, and
-  the header lists each account's weekly range.
+  the header lists each account's weekly range. By default each account's calls count
+  from the start of its own week.
   An hour's `+N%` is what its turns caused; the `read` note beside it is what
   the snapshots taken in that hour said, which can lag the turns behind them.
   Alongside points, tokens are priced in USD at [OpenAI's standard API rates](https://developers.openai.com/api/docs/pricing)
@@ -316,7 +321,8 @@ were asked, and the steepest hours.
   subscription's own accounting. A session's subagents roll into its row. With
   `ccmeter` history on disk, each hour also shows what the 5h and weekly windows
   read, and the default window starts at the weekly reset (the earliest one, when a
-  gateway is metered besides the login); without it, the last
+  gateway is metered besides the login; an hour then shows each one's readings by
+  name); without it, the last
   7 days.
 - **Gemini** reads step usage and model names from local Antigravity CLI and
   desktop conversation databases under `~/.gemini/antigravity-cli` and
